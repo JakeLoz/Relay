@@ -1,0 +1,63 @@
+# Local environments and build artifacts
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+build/
+dist/
+*.whl
+*.zip
+*.dll
+*.exe
+*.log
+*.bak
+*.tmp
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Local settings and secrets
+.env
+.env.*
+*.env
+*.key
+*.pem
+*.pfx
+*.p12
+*.secrets.*
+secrets/
+credentials*
+config.local.*
+
+# Local inference files
+models/
+weights/
+*.gguf
+*.safetensors
+*.bin
+*.onnx
+*.pt
+*.pth
+
+# Personal conversations, backups and exports
+*.sqlite*
+*.db
+*.db-*
+*.csv
+*.json
+*.jsonl
+history/
+chats/
+attachments/
+journal/
+exports/
+backups/
+Relay journal *.md
