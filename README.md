@@ -2,6 +2,8 @@
 
 Relay is a Windows desktop app for running open-weight GGUF models on your PC. Pick a model, switch mid-conversation, or compare two models on the same prompt.
 
+**[Download Relay v0.1.0 for Windows x64](https://github.com/JakeLoz/Relay/releases/download/v0.1.0/Relay-Setup-0.1.0-x64.exe)** · [SHA-256 checksum](https://github.com/JakeLoz/Relay/releases/download/v0.1.0/Relay-Setup-0.1.0-x64.exe.sha256) · [Latest release](https://github.com/JakeLoz/Relay/releases/latest)
+
 Relay uses Python and Tkinter for the interface and llama.cpp for inference. Chat, summaries, journal recall and benchmarks all run locally.
 
 In [Running local LLMs in Relay](https://jakelozano.dev/blog/local-llm-selector/), I walk through the model picker and share my benchmark results for Qwen3.5 4B and Qwen3-VL 8B.
@@ -12,12 +14,12 @@ In [Running local LLMs in Relay](https://jakelozano.dev/blog/local-llm-selector/
 
 Relay targets Windows 10 and 11 x64 with a Vulkan-capable GPU and driver. The installer includes Python and the inference runtime.
 
-1. Go to [GitHub Releases](https://github.com/JakeLoz/Relay/releases) and choose the `Relay-Setup-…-x64.exe` asset. If no installer is listed yet, follow [Run from source](#run-from-source).
+1. Download the installer and matching `.sha256` file above. Relay v0.1.0 is unsigned, so Windows may show an unknown publisher. [Verify the checksum](docs/windows-installer.md#verify-a-download) before opening the installer.
 2. Open setup. Review the install folder, shortcuts and system checks before selecting **Install**. The desktop shortcut is optional. If a required Visual C++ library is missing, setup asks before downloading Microsoft's verified x64 installer.
 3. Follow the live file list. Choose **Open the full setup log in Notepad** on the last page to inspect the details. Logs can contain personal Windows paths.
 4. Launch Relay from the Start menu. Select **Import GGUF** for a file you already have, or **Download** to browse public models. Model downloads are separate and can take several gigabytes.
 
-The first build is unsigned. Verify the download against its published SHA-256 checksum. See the [installer guide](docs/windows-installer.md) for verification, updates, uninstall behavior and build instructions.
+See the [installer guide](docs/windows-installer.md) for updates, uninstall behavior and build instructions.
 
 ### Update Relay
 
