@@ -1,14 +1,25 @@
 # <img src="assets/relay.svg" width="34" alt=""> Relay
 
-Relay is a Windows desktop app for trying open-weight language models. Switch models in the middle of a chat or compare two models on the same prompt.
+Relay is a Windows desktop app for running open-weight GGUF models on your PC. Pick a model, switch mid-conversation, or compare two models on the same prompt.
 
-The app uses Python and Tkinter for the interface and llama.cpp for local inference. You can run local models without a provider account.
+Relay uses Python and Tkinter for the interface and llama.cpp for inference. Chat, summaries, journal recall and benchmarks all run locally.
 
 In [Running local LLMs in Relay](https://jakelozano.dev/blog/local-llm-selector/), I walk through the model picker and share my benchmark results for Qwen3.5 4B and Qwen3-VL 8B.
 
-![Relay’s model picker open in a new chat with three local models and Qwen3.5 4B selected.](docs/screenshots/model-picker.webp)
+![Relay’s local model list shows file size, context and reply limits for three models, with Qwen3.5 4B selected.](docs/screenshots/model-picker.webp)
 
-## Setup
+## Install on Windows
+
+Relay targets Windows 10 and 11 x64 with a Vulkan-capable GPU and driver. The installer includes Python and the inference runtime.
+
+1. Go to [GitHub Releases](https://github.com/JakeLoz/Relay/releases) and choose the `Relay-Setup-…-x64.exe` asset. If no installer is listed yet, follow [Run from source](#run-from-source).
+2. Open setup. Review the install folder, shortcuts and system checks before selecting **Install**. The desktop shortcut is optional. If a required Visual C++ library is missing, setup asks before downloading Microsoft's verified x64 installer.
+3. Follow the live file list. Choose **Open the full setup log in Notepad** on the last page to inspect the details. Logs can contain personal Windows paths.
+4. Launch Relay from the Start menu. Select **Import GGUF** for a file you already have, or **Download** to browse public models. Model downloads are separate and can take several gigabytes.
+
+The first build is unsigned. Verify the download against its published SHA-256 checksum. See the [installer guide](docs/windows-installer.md) for verification, updates, uninstall behavior and build instructions.
+
+## Run from source
 
 These instructions use 64-bit Python 3.11 for Windows with Tcl/Tk and pip. Open PowerShell in the folder containing `relay.py`. Check that `python --version` points to Python 3.11.
 
@@ -38,12 +49,14 @@ Relay uses the pinned llama-cpp-python version for model inspection and token ac
 
 ## Try a local model
 
-Relay starts with an empty library. The screenshots show an example setup with three local models.
+On first launch, Relay opens an empty model library. The screenshots show an example setup with three models.
 
-1. Open **Models → My models → Import GGUF**. Choose a trusted single-file text model with a supported embedded chat template. Relay reads the model in place, so keep the file at that path.
-2. Alternatively, use **Models → Download** to list files from a public Hugging Face repository. Check the model card, license and size before downloading. Relay checks the file against the published size and SHA-256 digest.
+1. Select **Import GGUF** on the opening screen. Choose a trusted single-file text model with a supported embedded chat template. Relay reads the model in place, so keep the file at that path.
+2. You can also use **Download** to list files from a public Hugging Face repository. Check the model card, license and size before downloading. Relay checks the file against the published size and SHA-256 digest.
 3. Choose a context size and reply limit. For example, a 4,096-token context with a 1,024-token reply limit leaves 3,072 tokens for instructions, history and the new message. Reduce the context if you run out of memory.
 4. Select **Use in chat**. Choose **Set default** to start future chats with the same model.
+
+The start screen shows file size, context and maximum reply tokens. Click a model row to select it, then type in the prompt box. Open **Models** with **Ctrl+M** to edit limits or manage the full library. To pick up where you left off, choose **Resume last chat** (**Ctrl+R**) or open **History** (**Ctrl+H**).
 
 ![Context settings for Qwen3.5 4B show 4,096 tokens split into 3,072 for input and 1,024 for the reply.](docs/screenshots/context-settings.webp)
 
@@ -55,7 +68,7 @@ Choose a different model at the top of the chat before sending your next message
 
 ## Compare results
 
-In **Models → Compare & benchmark**, choose **Compare answers** to run your prompt on two local models, one at a time. **Benchmark speed** uses a fixed counting prompt and caps each reply at 64 tokens or the model's lower reply limit. Neither run includes your chat history.
+Open **Compare** (**Ctrl+K**) to bring your current draft into the comparison window. Edit the prompt and select two models, then choose **Compare answers** to run them one at a time. **Benchmark speed** uses a fixed counting prompt and caps each reply at 64 tokens or the model's lower reply limit. Neither run includes your chat history.
 
 ![One benchmark run with 64 output tokens per model shows 90.1 tokens per second for Qwen3.5 4B and 60.9 for Qwen3-VL 8B.](docs/screenshots/benchmark.webp)
 
@@ -66,20 +79,22 @@ In **Models → Compare & benchmark**, choose **Compare answers** to run your pr
 | Feature | Where the data goes |
 | --- | --- |
 | Local chat | The model runs on your PC. Relay stores history, settings, extracted attachment text and token IDs in `%LOCALAPPDATA%\Relay\history.sqlite3`. This database has no app-level encryption. |
+| Installation and updates | Setup can fetch a missing Visual C++ runtime from Microsoft with your permission. **Appearance → Check for updates on GitHub** opens the releases page in your browser. |
 | Downloads | Listing and downloading models contacts Hugging Face and its file hosts. Downloaded models go in `%LOCALAPPDATA%\Relay\models`. |
-| Optional providers | **Providers** supports OpenAI, Claude and Grok API keys through Windows Credential Manager. Testing a key contacts that provider. Before sending a cloud message, review the destination and text, including any history, instructions, journal excerpts or attachments. Provider charges may apply. |
 | Exports | You choose the destination. Treat journal excerpts, token IDs and logs as private. Keep them outside the source folder. |
+
+On upgrade, previous conversations stay in History. If the original model is unavailable, Relay selects the local default for the next reply. Relay leaves any credentials saved by older versions in Windows Credential Manager untouched.
 
 ## Tests
 
-Run these commands from the project folder after setup. Neither check requires a model file or API key.
+Run these commands from the project folder after setup. Both checks work offline without a model file.
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
 .\.venv\Scripts\python.exe -I -B relay.py --test
 ```
 
-The first command runs offline checks for the model library, history, journal, cloud request preparation and token accounting. The second runs the Windows interface at four window sizes with an in-memory database and an empty test credential store.
+The first command checks the model library, history, journal, upgrades and token accounting. The second checks the Windows interface at four window sizes, model selection, comparison setup, chat recovery and draft restoration using an in-memory database.
 
 ## License
 

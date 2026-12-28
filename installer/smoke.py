@@ -1,0 +1,60 @@
+"""Offline tests for a frozen or installed copy of Relay on Windows."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+def check_bundle(exe, model=None):
+    exe = Path(exe).resolve(strict=True)
+    base = exe.parent / "_internal"
+    for name in ("assets/Relay.ico", "docs/token-audit.md", "docs/journal.md", "ThirdPartyNotices.txt",
+                 "LICENSE", "llama_cpp/lib/llama.dll", "llama_cpp/lib/ggml-vulkan.dll"):
+        if not (base / name).is_file():
+            raise RuntimeError("Missing file in package: " + name)
+    for path in exe.parent.rglob("*"):
+        if path.suffix.lower() in {".gguf", ".sqlite", ".sqlite3", ".db", ".env", ".key", ".pem", ".pfx"}:
+            raise RuntimeError("Unexpected user file or model in package: " + path.name)
+    with tempfile.TemporaryDirectory(prefix="Relay smoke ") as folder:
+        work = Path(folder)
+        # Remove developer Python paths. Only the Windows runtime and bundled files should be needed.
+        env = {**os.environ, "LOCALAPPDATA": folder, "APPDATA": folder,
+               "PATH": str(Path(os.environ["SystemRoot"]) / "System32")}
+        for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "TCL_LIBRARY", "TK_LIBRARY"):
+            env.pop(key, None)
+
+        def run(*args, timeout=60):
+            result = subprocess.run([exe, *args], cwd=work, env=env, stdin=subprocess.DEVNULL,
+                                    capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW,
+                                    timeout=timeout)
+            if result.returncode:
+                raise RuntimeError(f"{args[0]} ended with {result.returncode}: {result.stderr[-1200:]!r}")
+            return result.stdout
+
+        text = work / "sample attachment.txt"
+        text.write_text("Relay \u2713", encoding="utf-8")
+        assert json.loads(run("--extract", text)) == {"text": "Relay \u2713", "name": text.name}
+        pdf = work / "sample.pdf"
+        from pypdf import PdfWriter
+        writer = PdfWriter()
+        writer.add_blank_page(width=72, height=72)
+        writer.write(str(pdf))
+        assert "No selectable text" in json.loads(run("--extract", pdf))["error"]
+        print("PASS packaged text and PDF workers", flush=True)
+        args = [model.resolve(strict=True)] if model else []
+        output = run("--test", *args, timeout=240 if args else 90)
+        if b"PASS resume" not in output or (model and b"PASS packaged local generation" not in output):
+            raise RuntimeError("The packaged Relay test did not finish")
+        if (work / "Relay" / "history.sqlite3").exists():
+            raise RuntimeError("UI test accessed a persistent chat database")
+        print("PASS packaged UI" + (" and real GGUF inspection and generation" if model else ""), flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("exe", type=Path)
+    parser.add_argument("--test-model", type=Path)
+    options = parser.parse_args()
+    check_bundle(options.exe, options.test_model)

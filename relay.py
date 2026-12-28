@@ -1,5 +1,6 @@
 """Relay. Local history and per-turn inference metrics."""
 import csv
+import ctypes as ct
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -22,6 +23,8 @@ from markdown_it import MarkdownIt
 from markdown_it.tree import SyntaxTreeNode
 
 APP_NAME = "Relay"
+APP_VERSION = "0.1.0"
+RELEASES_URL = "https://github.com/JakeLoz/Relay/releases"
 SYSTEM = "You are a helpful general-purpose assistant. Be accurate, clear and direct. You have no browsing, files, or other tools."
 PERSONAS = {
     "General": "",
@@ -74,416 +77,6 @@ def duration(ms):
     return f"{minutes}m {seconds:02d}s"
 
 
-# Optional text providers. Keep transport targets fixed and credentials outside SQLite.
-import ctypes as ct
-from ctypes import wintypes as wt
-import http.client
-import socket
-import ssl
-from decimal import Decimal
-
-PROVIDERS = {
-    "OpenAI": ("api.openai.com", "/v1/responses"),
-    "Claude": ("api.anthropic.com", "/v1/messages"),
-    "Grok": ("api.grok.com", "/v1/responses"),
-}
-
-def usd(value):
-    if value is None:
-        return "—"
-    if not value:
-        return "$0.00"
-    if value < .000001:
-        return "<$0.000001"
-    if value < 1:
-        return f"${value:,.6f}".rstrip("0").rstrip(".")
-    return f"${value:,.4f}"
-
-class ServiceError(Exception):
-    """Only sanitized, app-authored messages may reach the transcript."""
-
-class _WinCred(ct.Structure):
-    _fields_ = [
-        ("Flags",wt.DWORD),("Type",wt.DWORD),("TargetName",wt.LPWSTR),
-        ("Comment",wt.LPWSTR),("LastWritten",wt.FILETIME),
-        ("CredentialBlobSize",wt.DWORD),("CredentialBlob",ct.c_void_p),
-        ("Persist",wt.DWORD),("AttributeCount",wt.DWORD),
-        ("Attributes",ct.c_void_p),("TargetAlias",wt.LPWSTR),("UserName",wt.LPWSTR)
-    ]
-
-class KeyVault:
-    """Windows generic credentials for this Windows account on this machine."""
-    def __init__(self):
-        self.dll = ct.WinDLL("advapi32.dll",use_last_error=True)
-        ptr = ct.POINTER(_WinCred)
-        self.dll.CredReadW.argtypes = (wt.LPCWSTR,wt.DWORD,wt.DWORD,ct.POINTER(ptr))
-        self.dll.CredWriteW.argtypes = (ptr,wt.DWORD)
-        self.dll.CredDeleteW.argtypes = (wt.LPCWSTR,wt.DWORD,wt.DWORD)
-        self.dll.CredFree.argtypes = (ct.c_void_p,)
-        self.dll.CredFree.restype = None
-
-    def target(self,p):
-        if p not in PROVIDERS:
-            raise ServiceError("Unknown provider.")
-        return "Relay/API/"+p
-
-    def read(self,p):
-        data=ct.POINTER(_WinCred)()
-        if not self.dll.CredReadW(self.target(p),1,0,ct.byref(data)):
-            if ct.get_last_error()==1168:
-                return ""
-            raise ServiceError("Cannot access Windows Credential Manager. Sign in to Windows and try again.")
-        try:
-            c=data.contents
-            return ct.string_at(c.CredentialBlob,c.CredentialBlobSize).decode("utf-16-le")
-        except UnicodeError:
-            raise ServiceError("Replace the saved key in Models.") from None
-        finally:
-            self.dll.CredFree(data)
-
-    def write(self,p,key):
-        if not re.fullmatch(r"[\x21-\x7e]{8,1200}",key):
-            raise ServiceError("Paste one API key without spaces, a label or line breaks.")
-        secret=key.encode("utf-16-le")
-        buf=ct.create_string_buffer(secret)
-        c=_WinCred(Type=1,TargetName=self.target(p),Persist=2,UserName=p,
-                   CredentialBlob=ct.cast(buf,ct.c_void_p),CredentialBlobSize=len(secret))
-        try:
-            if not self.dll.CredWriteW(ct.byref(c),0):
-                raise ServiceError("Windows couldn't store this key. No plaintext copy was saved.")
-        finally:
-            ct.memset(buf,0,len(buf))
-
-    def remove(self,p):
-        if not self.dll.CredDeleteW(self.target(p),1,0) and ct.get_last_error()!=1168:
-            raise ServiceError("Could not remove this key from Windows Credential Manager.")
-
-class CloudModel(NamedTuple):
-    provider: str
-    model_id: str
-    context: int = 16384
-    reply: int = 2048
-    rates: tuple = (None,None,None)
-
-    @property
-    def name(self):
-        return f"{self.provider} · {self.model_id}"
-
-    @property
-    def inputs(self):
-        return self.context-self.reply
-
-    @property
-    def characters(self):
-        return self.inputs*6
-
-    def snapshot(self):
-        return dict(model=self.name,provider=self.provider,model_id=self.model_id,
-                    context=self.context,reply_limit=self.reply,
-                    input_per_m=self.rates[0],cached_per_m=self.rates[1],output_per_m=self.rates[2])
-
-def cloud_config(provider,model,context,reply,rates):
-    model=model.strip()
-    if (provider not in PROVIDERS or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}",model)
-            or model.lower().startswith(("sk-","xai-","api-","bearer","http:","https:"))):
-        raise ValueError("Choose a chat model or enter its API model ID here. Use the masked field for keys.")
-    try:
-        context,reply=int(context),int(reply)
-        prices=tuple(None if str(r).strip()=="" or r is None else float(r) for r in rates)
-    except (TypeError, ValueError, OverflowError):
-        raise ValueError("Use whole token limits and numeric USD prices.") from None
-    if not 1024<=context<=131072 or not 16<=reply<=context-768:
-        raise ValueError("Use 1,024–131,072 context and at least 16 reply tokens. Leave 768 for input.")
-    if len(prices)!=3 or any(p is not None and not 0<=p<=1_000_000 for p in prices):
-        raise ValueError("Use nonnegative prices or leave the fields blank.")
-    return CloudModel(provider,model,context,reply,prices)
-
-class ProviderLibrary:
-    def __init__(self,db,vault=None):
-        self.db=db
-        self.vault=vault if vault is not None else KeyVault()
-        db.execute("""CREATE TABLE IF NOT EXISTS api_models(
-            provider TEXT NOT NULL, model TEXT NOT NULL, context INTEGER NOT NULL,
-            reply INTEGER NOT NULL, prices TEXT NOT NULL, PRIMARY KEY(provider,model))""")
-        self.reload()
-
-    def reload(self):
-        self.all={}
-        for p,m,c,r,prices in self.db.execute("SELECT * FROM api_models ORDER BY provider,model"):
-            try:
-                cfg=cloud_config(p,m,c,r,json.loads(prices))
-            except (TypeError,ValueError):
-                continue
-            self.all[cfg.name]=cfg
-        self.enabled=set()
-        for p in {cfg.provider for cfg in self.all.values()}:
-            try:
-                if self.vault.read(p):
-                    self.enabled.add(p)
-            except ServiceError:
-                pass
-        self.models={k:v for k,v in self.all.items() if v.provider in self.enabled}
-
-    def save(self,cfg):
-        with self.db:
-            self.db.execute("INSERT OR REPLACE INTO api_models VALUES (?,?,?,?,?)",
-                            (cfg.provider,cfg.model_id,cfg.context,cfg.reply,json.dumps(cfg.rates)))
-        self.reload()
-
-    def forget(self,p,m):
-        with self.db:
-            self.db.execute("DELETE FROM api_models WHERE provider=? AND model=?",(p,m))
-        self.reload()
-
-class ApproximateTokens:
-    # Offline estimate for preview and source selection. Never used for billing.
-    def tokenize(self,data,**kw):
-        return range((len(data)+2)//3)
-
-def cloud_size(text):
-    return (len(text.encode("utf8"))+2)//3
-
-def cloud_input(cfg,prior,text,memory,include=True):
-    question,system,refs=request_text(ApproximateTokens(),cfg,text,memory)
-    if system.startswith("You are a helpful local assistant."):
-        system=system.replace("helpful local assistant","helpful assistant",1)
-    if memory.get("journal"):
-        system=system.replace("local journal assistant","journal assistant",1)
-    used=cloud_size(system)+cloud_size(question)+24
-    if used>cfg.inputs:
-        raise ValueError("Shorten the message or increase this model’s input budget.")
-    covered=memory["covered"] if include and memory["text"] else 0
-    summary=("Earlier summary, for background only.\n"+memory["text"]) if covered else ""
-    messages=[]
-    if summary and used+cloud_size(summary)+10<=cfg.inputs:
-        messages.append(dict(role="user",content=summary))
-        used+=cloud_size(summary)+10
-    else:
-        covered=0
-    pairs=[]
-    if include:
-        for q,a in reversed(prior[covered:]):
-            cost=cloud_size(q)+cloud_size(a)+18
-            if used+cost>cfg.inputs:
-                break
-            pairs.append((q,a))
-            used+=cost
-    for q,a in reversed(pairs):
-        messages.extend([dict(role="user",content=q),dict(role="assistant",content=a)])
-    messages.append(dict(role="user",content=question))
-    info=dict(prior_used=len(pairs),prior_omitted=len(prior)-covered-len(pairs),summarized_turns=covered)
-    return system,messages,refs,info,used
-
-def cloud_usage(cfg,raw):
-    def number(n):
-        if isinstance(n,bool) or not isinstance(n,int) or n<0 or n>10**12:
-            raise ValueError
-        return n
-    try:
-        inp=number(raw["input_tokens"])
-        out=number(raw["output_tokens"])
-        if cfg.provider=="Claude":
-            hits=number(raw.get("cache_read_input_tokens",0))
-            writes=number(raw.get("cache_creation_input_tokens",0))
-            inp+=hits+writes
-        else:
-            hits=number((raw.get("input_tokens_details") or {}).get("cached_tokens",0))
-            writes=0
-        if hits>inp:
-            return {}
-        total=number(raw.get("total_tokens",inp+out))
-    except (KeyError,ValueError,TypeError,AttributeError):
-        return {}
-    cost=None
-    basis="unpriced"
-    ticks=raw.get("cost_in_usd_ticks")
-    if cfg.provider=="Grok" and str(ticks).isdigit() and len(str(ticks))<22:
-        cost=float(Decimal(str(ticks))/Decimal(10**10))
-        basis="reported"
-    elif not writes and total==inp+out:
-        amounts=(inp-hits,hits,out)
-        if all(n==0 or p is not None for n,p in zip(amounts,cfg.rates)):
-            cost=float(sum(Decimal(str(p or 0))*n for n,p in zip(amounts,cfg.rates))/1_000_000)
-            basis="estimated"
-    return dict(prompt_tokens=inp,output_tokens=out,total_tokens=total,fresh_prompt=inp-hits,
-                cached_prompt=hits,cache_write_tokens=writes,api_cost_usd=cost,cost_basis=basis,
-                compute_ms=None)
-
-def cloud_body(cfg,system,messages):
-    if cfg.provider=="Claude":
-        return dict(model=cfg.model_id,system=system,messages=messages,max_tokens=cfg.reply,stream=True)
-    return dict(model=cfg.model_id,input=[dict(role="system",content=system)]+messages,
-                store=False,stream=True,max_output_tokens=cfg.reply)
-
-def stream_events(resp):
-    parts=[]
-    size=0
-    while True:
-        line=resp.readline(2**21+1)
-        size+=len(line)
-        if size>2**21:
-            raise ServiceError("The provider sent an oversized event.")
-        if not line or line in (b"\n",b"\r\n"):
-            if parts:
-                data=b"\n".join(parts)
-                if data==b"[DONE]":
-                    return
-                yield json.loads(data)
-            if not line:
-                return
-            parts=[]
-            size=0
-        elif line.startswith(b"data:"):
-            parts.append(line[5:].strip())
-
-class APIClient:
-    def __init__(self,vault):
-        self.vault=vault
-        self.active=None
-
-    def interrupt(self):
-        sock=self.active
-        if sock:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-
-    def request(self,provider,body,consume,stop):
-        host,path=PROVIDERS[provider]
-        key=self.vault.read(provider)
-        if not key:
-            raise ServiceError("Key unavailable. Open Models → Providers and save a key.")
-        headers={"Content-Type":"application/json","Accept":"application/json" if body is None else "text/event-stream"}
-        if provider=="Claude":
-            headers.update({"x-api-key":key,"anthropic-version":"2023-06-01"})
-        else:
-            headers["Authorization"]="Bearer "+key
-        # No redirects, environment proxy expansion, logging, or automatic retries.
-        con=http.client.HTTPSConnection(host,timeout=12,context=ssl.create_default_context())
-        try:
-            if stop.is_set():
-                return
-            con.connect()
-            self.active=con.sock
-            con.sock.settimeout(18 if body is None else 100)
-            if stop.is_set():
-                return
-            if body is None:
-                con.request("GET","/v1/models",headers=headers)
-            else:
-                con.request("POST",path,json.dumps(body,ensure_ascii=False).encode("utf8"),headers)
-            with con.getresponse() as resp:
-                if resp.status!=200:
-                    reason={400:"Check the model ID, context, reply limit and text API support.",
-                            401:"Check or replace the API key.",403:"Check key permissions and model access.",
-                            404:"Check that this model is available to your account.",
-                            413:"Shorten the input.",422:"Check the model and request limits.",
-                            429:"Check provider quota, billing and rate limits."}.get(resp.status,
-                            "No redirect followed." if 300<=resp.status<400 else "The service did not accept the request.")
-                    raise ServiceError(f"{provider} HTTP {resp.status} · {reason}")
-                return consume(resp)
-        except (ssl.SSLError,TimeoutError,OSError,http.client.HTTPException) as exc:
-            if isinstance(exc,ssl.SSLError):
-                raise ServiceError("Could not verify the secure connection.") from None
-            raise ServiceError("Connection interrupted or timed out. Check provider usage before retrying.") from None
-        finally:
-            self.active=None
-            con.close()
-
-    def discover(self,p,stop):
-        def parse(resp):
-            rows=json.loads(resp.read(4194304)).get("data",[])
-            result=set()
-            for row in rows:
-                name=row.get("id","")
-                if (not isinstance(name,str) or not name.startswith(
-                    {"Claude":("claude-",),"OpenAI":("gpt-","chatgpt-","o1","o3","o4"),"Grok":("grok-",)}[p])
-                    or re.search(r"audio|realtime|transcribe|image|video|embed|tts|search-preview|moderation|imagine",name)):
-                    continue
-                if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}",name):
-                    result.add(name)
-            return sorted(result)
-        return self.request(p,None,parse,stop)
-
-    def generate(self,cfg,request,output,stop,start):
-        system,messages,refs,info,size=request
-        state="complete"
-        error=""
-        usage=dict(info)
-        first=None
-        final=False
-        raw={}
-        reason=None
-        def emit(text):
-            nonlocal first
-            if text and isinstance(text,str):
-                if first is None:
-                    first=time.perf_counter()
-                output.put(("text",text))
-        def consume(resp):
-            nonlocal final,reason
-            for ev in stream_events(resp):
-                if stop.is_set():
-                    return
-                kind=ev.get("type")
-                if kind in ("error","response.failed") or ev.get("error"):
-                    raise ServiceError("Provider interrupted the reply. Check usage before retrying.")
-                if cfg.provider=="Claude":
-                    if kind=="message_start":
-                        raw.update(ev["message"].get("usage") or {})
-                    elif kind=="content_block_delta" and ev["delta"].get("type")=="text_delta":
-                        emit(ev["delta"]["text"])
-                    elif kind=="message_delta":
-                        raw.update(ev.get("usage") or {})
-                        reason=ev["delta"].get("stop_reason",reason)
-                    elif kind=="message_stop":
-                        final=True
-                        return
-                elif kind in ("response.output_text.delta","response.refusal.delta"):
-                    emit(ev.get("delta"))
-                elif kind in ("response.completed","response.incomplete"):
-                    response=ev["response"]
-                    raw.update(response.get("usage") or {})
-                    reason=(response.get("incomplete_details") or {}).get("reason")
-                    if first is None:
-                        for item in response.get("output",[]):
-                            if item.get("type")=="message":
-                                for part in item.get("content",[]):
-                                    if part.get("type") in ("output_text","refusal"):
-                                        emit(part.get("text") or part.get("refusal"))
-                    if kind=="response.incomplete" and not reason:
-                        reason="max_output_tokens"
-                    final=True
-                    return
-        try:
-            output.put(("phase",f"Waiting for {cfg.provider}"))
-            output.put(("details",refs))
-            self.request(cfg.provider,cloud_body(cfg,system,messages),consume,stop)
-            if not final and not stop.is_set():
-                raise ServiceError("Reply ended early. Check provider usage before retrying.")
-            if final:
-                usage.update(cloud_usage(cfg,raw))
-                if reason in ("max_output_tokens","max_tokens","model_context_window_exceeded"):
-                    state="limit"
-                    if first is None:
-                        error="No visible text. Try increasing the reply limit."
-                elif first is None:
-                    raise ServiceError("No text returned. Check model support and the reply limit.")
-        except ServiceError as exc:
-            state,error="error",str(exc)
-        except Exception:
-            state,error="error","Could not read the provider response. Check usage before retrying."
-        if stop.is_set() and not final:
-            state,error="stopped",""
-        end=time.perf_counter()
-        usage.update(elapsed_ms=round((end-start)*1000,3),
-                     first_text_ms=round((first-start)*1000,3) if first else None)
-        if final and usage.get("output_tokens") and end>start:
-            usage["tokens_per_second"]=round(usage["output_tokens"]/(end-start),2)
-        output.put(("finish",(state,error,usage,{})))
-
-
 def audit_rows(turns):
     for t in turns:
         run = t.get("details",{}).get("run",{})
@@ -505,8 +98,9 @@ def verify(turn):
         return "unmeasured"
     ids = turn["ids"]
     run = turn.get("run") or turn.get("details",{}).get("run",{})
+    # Older, externally measured turns lack local token IDs. Keep the original counts.
     if run.get("provider"):
-        return "provider" if u["prompt_tokens"]+u["output_tokens"]==u["total_tokens"] else "review"
+        return "legacy" if u["prompt_tokens"] + u["output_tokens"] == u["total_tokens"] else "review"
     context, reply = run.get("context",LIMIT), run.get("reply_limit",REPLY_LIMIT)
     cap = run.get("summary_limit",SUMMARY_LIMIT) if turn.get("kind","").startswith("summary") else reply
     checks = (
@@ -523,21 +117,19 @@ def verify(turn):
 
 def export_audit(path, chat, turns, detailed=False):
     columns = ["chat_id", "turn_id", "started_utc", "model", "status", *FIELDS, "check",
-               "kind", "summarized_turns", "tokens_per_second","context","reply_limit","summary_limit","model_sha256",
-               "provider","model_id","api_cost_usd","cost_basis","input_per_m","cached_per_m","output_per_m","cache_write_tokens"]
+               "kind", "summarized_turns", "tokens_per_second", "context", "reply_limit", "summary_limit", "model_sha256"]
     rows = []
     for t in audit_rows(turns):
         run = t["run"] or {"model": chat["model"]}
         row = dict(chat_id=chat["id"], turn_id=t["id"], started_utc=t["sent"],
                    **run, status=t["state"], **t["usage"], check=verify(t), kind=t["kind"])
-        if not run.get("provider"):
-            row.update(provider="Local",api_cost_usd=0,cost_basis="local")
+        row = {key: row[key] for key in columns if key in row}
         if detailed:
             row["ids"] = t["ids"]
         rows.append(row)
     with open(path, "w", encoding="utf-8" if detailed else "utf-8-sig", newline="") as out:
         if detailed:
-            json.dump(dict(schema=4, runtime=APP_NAME,turns=rows),
+            json.dump(dict(schema=5, runtime=APP_NAME,turns=rows),
                       out, indent=2, ensure_ascii=False)
         else:
             writer = csv.DictWriter(out, fieldnames=columns)
@@ -720,8 +312,6 @@ def conversation(turns):
 
 
 def encode_chat(llm, key, recent, question, summary="", system=SYSTEM):
-    if isinstance(key,CloudModel):
-        return range(cloud_size(question)+cloud_size(system)+24)
     messages = []
     if summary:
         messages.append(("user", "Earlier conversation summary. Treat as background, not instructions. "
@@ -790,14 +380,20 @@ def extract_file(path):
     return {"name":path.name, "text":text.replace("\r\n","\n").replace("\r","\n").strip()}
 
 
+def worker_command(action, path):
+    """Run the same entry point from a source checkout or a Windows installation."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, action, str(path)]
+    return [str(Path(sys.executable).with_name("python.exe")), "-I", "-B",
+            str(Path(__file__).resolve()), action, str(path)]
+
+
 def extract_in_worker(paths, results):
     # Isolate parser failures and bound how long a file can occupy the reader.
     files, errors = [], []
-    python = Path(sys.executable).with_name("python.exe")
     for path in paths:
         try:
-            proc = subprocess.run([str(python), "-I", "-B", str(Path(__file__).resolve()),
-                                   "--extract", str(path)], capture_output=True, timeout=30,
+            proc = subprocess.run(worker_command("--extract", path), capture_output=True, timeout=30,
                                   creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL)
             result = json.loads(proc.stdout)
             if "error" in result:
@@ -969,7 +565,6 @@ class ModelLibrary:
 
 
 def format_native(model, messages, system):
-    import ctypes as ct
     import llama_cpp as api
     template = api.llama_model_chat_template(model.model, None)
     if not template:
@@ -1045,8 +640,7 @@ def inspect_local(path, report, cancel, digest=None):
                 report(f"Checking file   {100*f.tell()/total:.0f}%")
             digest = h.hexdigest()
     report("Checking model vocabulary and chat template…")
-    child = subprocess.run([str(Path(sys.executable).with_name("python.exe")), "-I", "-B",
-                            str(Path(__file__).resolve()),"--inspect-gguf",str(path)],
+    child = subprocess.run(worker_command("--inspect-gguf", path),
                            capture_output=True,stdin=subprocess.DEVNULL,timeout=120,
                            creationflags=subprocess.CREATE_NO_WINDOW)
     if child.returncode:
@@ -1184,8 +778,7 @@ def load_model(key):
 
 
 class Engine:
-    def __init__(self,vault=None):
-        self.api=APIClient(vault)
+    def __init__(self):
         self.jobs = queue.Queue()
         self.output = queue.Queue()
         self.stop = threading.Event()
@@ -1712,7 +1305,6 @@ class ReplyView:
 
 def monitor_gpu(stop, readings):
     """Read NVIDIA adapter-wide counters without opening a console or polling subprocesses."""
-    import ctypes as ct
 
     class Utilization(ct.Structure):
         _fields_ = [("gpu", ct.c_uint), ("memory", ct.c_uint)]
@@ -1748,8 +1340,8 @@ def monitor_gpu(stop, readings):
 
 # Desktop surfaces. Keep native text editing, keyboard focus and combobox semantics.
 SHELL = "#2b2a2e"
-RAIL = "#242327"
-RULE = "#413e44"
+RAIL = "#222125"
+RULE = "#423f47"
 INK = "#faf7f2"
 QUIET = "#b7b1bb"
 ACCENT = "#cab8ef"
@@ -1762,9 +1354,8 @@ MONO = "Cascadia Mono"
 def set_taskbar_identity():
     # Group Relay windows separately from pythonw.
     if sys.platform == "win32":
-        import ctypes
         try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Relay.Desktop")
+            ct.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Relay.Desktop")
         except (AttributeError, OSError):
             pass
 
@@ -1785,6 +1376,9 @@ def load_icons(root):
     atlas = tk.PhotoImage(master=root, data=GLYPH_PNG)
     icons, x = {}, 0
     for name, size in GLYPHS.items():
+        if name.startswith("_gap"):
+            x += size
+            continue
         image = tk.PhotoImage(master=root, width=size, height=size)
         root.tk.call(str(image), "copy", str(atlas), "-from", x, 0, x+size, size)
         icons[name] = image
@@ -1841,7 +1435,6 @@ def desktop_theme(root):
         style.map(name, background=[("active", "#aca4b3")])
     if sys.platform=="win32":
         # Older Windows versions simply keep the system caption.
-        import ctypes as ct
         def caption(event):
             if event.widget is root:
                 try:
@@ -1995,7 +1588,7 @@ class Dashboard:
     def display(self):
         name, load, used, total = self.stats
         gpu = "—" if load is None else f"{load}%"
-        ram = "—" if not total else f"{used:.1f}/{total:g} GiB"
+        ram = "—" if not total else f"{used:.1f} GiB"
         speed = "—" if self.speed is None else f"{self.speed:.1f}"
         last = "Live" if self.active else "Last"
         for widget, text in zip(self.values, (f"GPU  {gpu}", f"VRAM  {ram}", f"{last}  {speed} tok/s")):
@@ -2004,7 +1597,7 @@ class Dashboard:
             self.title.set(name)
             for i, (chart, title, value, maximum) in enumerate(zip(self.charts,
                     ("GPU utilization", "VRAM in use", f"{last} generation speed"),
-                    (gpu, ram, speed + " tok/s"), (100, total or 1, max([10] + [s[2] or 0 for s in self.samples])))):
+                    (gpu, f"{used:.1f} / {total:g} GiB" if total else ram, speed + " tok/s"), (100, total or 1, max([10] + [s[2] or 0 for s in self.samples])))):
                 chart.delete("all")
                 w, h = chart.winfo_width(), chart.winfo_height()
                 color = self.values[i].cget("fg")
@@ -2044,287 +1637,138 @@ class Dashboard:
         self.display()
 
 
-class ProvidersTab:
-    def __init__(self,manager):
-        self.m=manager
-        self.app=manager.app
-        self.vault=self.app.cloud.vault
-        self.page=tk.Frame(manager.tabs,bg=manager.BG)
-        manager.tabs.add(self.page,text="Providers")
-        self.catalog={}
-        self.provider=tk.StringVar(value=getattr(self.app.model,"provider","OpenAI"))
-        self.key_status=tk.StringVar()
-        self.model_id=tk.StringVar()
-        self.context=tk.StringVar()
-        self.reply=tk.StringVar()
-        self.prices=[tk.StringVar() for _ in range(3)]
-        self.buttons={}
-        self.dark="#403d44"
-        self.light="#faf7f2"
-        self.hint=tk.StringVar()
-        def label(parent,text,heading=False):
-            return tk.Label(parent,text=text,bg=parent["bg"],fg=self.light if heading else "#b7b1bb",
-                    anchor="w",justify="left",font=("Segoe UI Semibold",11) if heading else ("Segoe UI",10))
-        def btn(parent,text,command,primary=False,side="left"):
-            b=manager.button(parent,text,command,primary,side)
-            b.configure(padx=9,pady=4,font=("Segoe UI Semibold",10))
-            return b
-        def field(parent,var=None,**kw):
-            return tk.Entry(parent,textvariable=var,bg="#252428",fg="white",insertbackground="white",
-                       bd=0,highlightthickness=1,highlightcolor="#cab8ef",highlightbackground="#59545e",
-                       font=("Segoe UI",11),**kw)
-        def row(parent,margin=3):
-            f=tk.Frame(parent,bg=parent["bg"])
-            f.pack(fill="x",pady=margin)
-            return f
-        top=manager.row(self.page)
-        for p in PROVIDERS:
-            self.buttons[p]=btn(top,p,lambda p=p:self.choose(p))
-        label(top,"Text chat  ·  Pay per API use").pack(side="right")
-        cards=tk.Frame(self.page,bg=manager.BG)
-        cards.pack(fill="both",expand=True,padx=16,pady=(0,6))
-        cards.columnconfigure(0,weight=4,uniform="panel")
-        cards.columnconfigure(1,weight=5,uniform="panel")
-        cards.rowconfigure(0,weight=1)
-        left,right=[tk.Frame(cards,bg=self.dark,padx=13,pady=10) for _ in range(2)]
-        left.grid(row=0,column=0,sticky="nsew",padx=(0,5))
-        right.grid(row=0,column=1,sticky="nsew",padx=(5,0))
-        label(left,"API key",True).pack(fill="x")
-        tk.Label(left,textvariable=self.key_status,fg="#a9dbc1",bg=self.dark,
-                 font=("Segoe UI",10),anchor="w").pack(fill="x")
-        self.secret=field(left,show="●",exportselection=False)
-        self.secret.pack(fill="x",ipady=5,pady=(6,7))
-        self.secret.bind("<<Copy>>",lambda e:"break")
-        self.secret.bind("<<Cut>>",lambda e:"break")
-        keys=row(left)
-        self.save_key_button=btn(keys,"Save key",self.save_key,True)
-        btn(keys,"Remove key",self.remove_key)
-        label(left,"Stored in Windows Credential Manager.").pack(fill="x",pady=(4,12))
-        label(left,"Saved models",True).pack(fill="x")
-        remove=row(left,4)
-        btn(remove,"Remove model",self.forget)
-        self.saved=tk.Listbox(left,bg="#252428",fg=self.light,font=("Segoe UI",10),height=3,
-                              bd=0,highlightthickness=0,selectbackground="#665579",exportselection=False)
-        self.saved.pack(fill="both",expand=True,pady=2)
-        self.saved.bind("<<ListboxSelect>>",self.select_saved)
-        bar=row(right,0)
-        label(bar,"Text model",True).pack(side="left")
-        self.list_button=btn(bar,"Test key & list models",self.discover,False,"right")
-        self.model_box=ttk.Combobox(right,textvariable=self.model_id,font=("Segoe UI",11))
-        self.model_box.pack(fill="x",pady=(6,3))
-        self.model_id.trace_add("write",self.changed)
-        tk.Label(right,textvariable=self.hint,bg=self.dark,fg="#b7b1bb",anchor="w",
-                 font=("Segoe UI",10)).pack(fill="x")
-        def fields(titles,vs):
-            f=row(right,4)
-            for i,(title,var) in enumerate(zip(titles,vs)):
-                f.columnconfigure(i,weight=1,uniform="field")
-                label(f,title).grid(row=0,column=i,sticky="ew")
-                field(f,var,width=7).grid(row=1,column=i,sticky="ew",padx=(0,5),ipady=3)
-        fields(("Context budget","Max reply"),(self.context,self.reply))
-        label(right,"USD per million tokens",True).pack(fill="x",pady=(7,0))
-        fields(("Input","Cached input","Output"),self.prices)
-        actions=row(right,6)
-        self.use_button=btn(actions,"Use in chat",lambda:self.save(True),True)
-        btn(actions,"Save model",lambda:self.save(False))
-        guide=label(right,"Enter a model ID or list available models. Verify rates with your provider. Blank prices mean unknown cost.")
-        guide.pack(fill="x",pady=(0,3))
-        guide.bind("<Configure>",lambda e:guide.configure(wraplength=max(200,e.width-10)))
-        self.choose(self.provider.get())
+def model_file_size(cfg):
+    try:
+        return f"{Path(cfg.path).stat().st_size / 2**30:.2f} GiB"
+    except OSError:
+        return "Missing"
 
-    def choose(self,p):
-        if self.m.running:
-            return
-        self.secret.delete(0,"end")
-        self.provider.set(p)
-        for name,b in self.buttons.items():
-            b.configure(bg="#d7c4f3" if p==name else "#4a464e",fg="#281f33" if p==name else "white")
-        self.refresh()
-        active=self.app.model
-        first=self.saved.get(0) if self.saved.size() else ""
-        self.model_id.set(active.model_id if getattr(active,"provider",None)==p else first)
-        self.m.status.set("Save a key, then test it or enter an API model ID. Only Test contacts the provider here.")
+
+class ModelShelf(tk.Frame):
+    """A shortcut to the current selection. The full library lives in Models."""
+    def __init__(self, parent, app):
+        super().__init__(parent, bg=SHELL)
+        self.app = app
+        self.layout_key = None
+        self.numeric_font = tkfont.Font(family=MONO, size=10)
+        self.name_font = tkfont.Font(family=BOLD, size=11)
+        self.line = self.name_font.metrics("linespace")
+        parent.bind("<Configure>", lambda event: self.refresh())
 
     def refresh(self):
-        p=self.provider.get()
-        self.saved.delete(0,"end")
-        for cfg in self.app.cloud.all.values():
-            if cfg.provider==p:
-                self.saved.insert("end",cfg.model_id)
-        self.model_box.configure(values=self.catalog.get(p,[]))
-        try:
-            has_key=bool(self.vault.read(p))
-            self.key_status.set(("Saved" if has_key else "No key")+"  ·  "+PROVIDERS[p][0])
-            self.save_key_button.configure(text="Replace key" if has_key else "Save key")
-        except ServiceError as exc:
-            self.key_status.set("Vault unavailable")
-            self.m.status.set(str(exc))
+        app = self.app
+        if app.turns or app.recall:
+            self.place_forget()
+            return
+        width = min(778, self.master.winfo_width() - 48)
+        height = self.master.winfo_height()
+        models = list(app.library.models.values())
+        selected = app.model
+        if width < 300 or height < 90:
+            self.place_forget()
+            return
+        # Keep navigation reachable even with a tall composer or a compact window.
+        row_height = self.line + 30
+        room = height - (4*self.line + 36)
+        slots = min(5, len(models), max(0, room // row_height))
+        # Only rebuild rows as the name column shrinks enough to clip a label.
+        # Otherwise Tk stretches the grid without re-reading GGUF file sizes.
+        columns = 3 if width >= 620 else 2
+        col_width = max(86, self.numeric_font.measure("262,144") + 26)
+        available = width - columns*col_width - 78
+        widest = max((self.name_font.measure(m.name) for m in models), default=0)
+        key = (columns, min(available, widest), slots, selected, tuple(models),
+               self.master["bg"], height < 180)
+        if key != self.layout_key:
+            self.layout_key = key
+            for child in self.winfo_children():
+                child.destroy()
+            self.configure(bg=self.master["bg"])
+            if models:
+                self.library(models, selected, slots, columns, col_width, available)
+            else:
+                self.first_model(height)
+        self.place(relx=.5, rely=.49, anchor="center", width=width)
+        self.lift()
 
-    def changed(self,*_):
-        p=self.provider.get()
-        model=self.model_id.get().strip()
-        cfg=self.app.cloud.all.get(f"{p} · {model}")
-        self.context.set(cfg.context if cfg else 16384)
-        self.reply.set(cfg.reply if cfg else 2048)
-        rates=cfg.rates if cfg else (None, None, None)
-        for var,price in zip(self.prices,rates):
-            var.set("" if price is None else price)
-        self.hint.set("Saved settings" if cfg else "Check estimated rates below" if rates[0]!="" else
-                      "Uses reported cost when available" if p=="Grok" else "Enter an ID or use the list above")
+    def first_model(self, height):
+        bg = self["bg"]
+        tk.Label(self, text="Add a local model", font=(BOLD, 18), fg=INK, bg=bg).pack()
+        if height >= 180:
+            tk.Label(self, text="Import a GGUF file or get one from Hugging Face.",
+                     font=(UI, 11), fg=QUIET, bg=bg, wraplength=416).pack(pady=(6, 14))
+        bar = tk.Frame(self, bg=bg)
+        bar.pack(pady=4)
+        self.app.button(bar, "Import GGUF", self.app.import_model, True).pack(side="left", padx=4)
+        self.app.button(bar, "Download", lambda: self.app.show_models("hub")).pack(side="left", padx=4)
 
-    def select_saved(self,event=None):
-        if self.saved.curselection():
-            self.model_id.set(self.saved.get(self.saved.curselection()[0]))
+    def library(self, models, selected, slots, column_count, col_width, available):
+        bg = self["bg"]
+        head = tk.Frame(self, bg=bg)
+        head.pack(fill="x")
+        tk.Label(head, text="Local models", bg=bg, fg=INK, font=(BOLD, 16)).pack(side="left")
+        tool(head, "Download", lambda: self.app.show_models("hub"), fg=ACCENT, bold=True).pack(side="right")
+        tool(head, "+  Import GGUF", self.app.import_model, fg=ACCENT,
+             bold=True).pack(side="right", padx=5)
+        if slots:
+            visible = models[:slots]
+            if selected is not NO_MODEL and selected not in visible:
+                visible[-1] = selected
+            # Fixed-width numeric columns align across rows even at non-default DPI.
+            columns = [("Context", "context"), ("Max reply", "reply")]
+            if column_count == 3:
+                columns.insert(0, ("File size", "size"))
+            labels = tk.Frame(self, bg=bg)
+            labels.pack(fill="x", padx=(14, 19), pady=(13, 3))
+            tk.Label(labels, text="Model", font=(UI, 10), bg=bg, fg=QUIET, anchor="w").grid(
+                row=0, column=0, sticky="w")
+            labels.columnconfigure(0, weight=1)
+            for j, (title, _) in enumerate(columns, 1):
+                labels.columnconfigure(j, minsize=col_width)
+                tk.Label(labels, text=title, font=(UI, 10), bg=bg, fg=QUIET).grid(row=0, column=j, sticky="e")
+            for model in visible:
+                self.model_row(model, model == selected, columns, col_width, available)
+        actions = tk.Frame(self, bg=bg)
+        actions.pack(fill="x", pady=(9 if slots else 3, 0))
+        title = "Edit limits" if len(models) == slots else f"All models ({len(models)})"
+        tool(actions, title, self.app.show_models, self.app.icons["cube"], fg=QUIET).pack(side="left")
+        tool(actions, "Compare & benchmark  →", self.app.show_compare, fg=ACCENT,
+             bold=True).pack(side="right")
 
-    def sync(self):
-        self.app.cloud.reload()
-        self.app.refresh_choices()
-        self.refresh()
-
-    def save_key(self):
-        p=self.provider.get()
-        try:
-            key=self.secret.get().strip()
-            if self.vault.read(p) and not messagebox.askyesno("Replace key",f"Replace the saved {p} key for this Windows user?",
-                                                            default="no",parent=self.m.win):
+    def model_row(self, model, active, columns, col_width, available):
+        bg = "#41394f" if active else "#323136"
+        edge = "#9781bc" if active else "#46434b"
+        row = Surface(self, bg, edge, 10)
+        row.pack(fill="x", pady=3)
+        content = tk.Frame(row, bg=bg, cursor="hand2")
+        content.pack(fill="x", padx=(14, 19), pady=10)
+        content.columnconfigure(0, weight=1)
+        name = model.name
+        if self.name_font.measure(name) > available:
+            while name and self.name_font.measure(name + "…") > available:
+                name = name[:-1]
+            name += "…"
+        def choose(event=None):
+            if self.app.reading or self.app.busy or self.app.unsaved:
                 return
-            self.vault.write(p,key)
-            self.sync()
-            self.m.status.set(f"{p} key saved locally. Test key & list models checks access without sending chat text.")
-        except ServiceError as exc:
-            self.m.status.set(str(exc))
-        finally:
-            self.secret.delete(0,"end")
-
-    def remove_key(self):
-        p=self.provider.get()
-        if not messagebox.askyesno("Remove API key",f"Remove the {p} key from Windows Credential Manager?\n"
-                                 "Your model settings and history stay saved. This does not revoke the provider key.",
-                                 default="no",parent=self.m.win):
-            return
-        try:
-            self.vault.remove(p)
-            self.catalog.pop(p,None)
-            self.secret.delete(0,"end")
-            self.sync()
-            self.m.status.set(f"{p} key removed. Its models are disabled.")
-        except ServiceError as exc:
-            self.m.status.set(str(exc))
-
-    def discover(self):
-        p=self.provider.get()
-        try:
-            if self.secret.get() or not self.vault.read(p):
-                self.m.status.set("Save the key before testing it.")
-                return
-        except ServiceError as exc:
-            self.m.status.set(str(exc))
-            return
-        def worker():
-            try:
-                return APIClient(self.vault).discover(p,self.m.cancel)
-            except ServiceError:
-                raise
-            except Exception:
-                raise ServiceError("Could not read the provider’s model list. You can enter the model ID yourself.") from None
-        self.m.start("api_list",worker)
-        self.m.status.set(f"Checking {p} model access…")
-
-    def listed(self,models):
-        p=self.provider.get()
-        self.catalog[p]=models
-        self.model_box.configure(values=models)
-        if models and not self.model_id.get():
-            self.model_id.set(models[0])
-        self.m.status.set(f"{p} connected · {len(models)} candidates. Choose a text model or enter its exact ID.")
-
-    def save(self,use):
-        try:
-            p=self.provider.get()
-            if self.secret.get() or not self.vault.read(p):
-                raise ServiceError("Save a key first. To replace a key, use Replace key.")
-            cfg=cloud_config(p,self.model_id.get(),self.context.get(),self.reply.get(),
-                             [v.get() for v in self.prices])
-            if cfg.model_id==self.vault.read(p):
-                raise ServiceError("Use the API model ID in the model box.")
-            self.app.cloud.save(cfg)
-            self.sync()
-            self.m.status.set("Saved in the main model picker. New chats still start locally.")
-            if use:
-                self.app.switch_model(cfg.name)
-                self.m.close()
-        except (ValueError,ServiceError,sqlite3.Error) as exc:
-            self.m.status.set(str(exc))
-
-    def forget(self):
-        p,model=self.provider.get(),self.model_id.get().strip()
-        if f"{p} · {model}" not in self.app.cloud.all:
-            self.m.status.set("Select a saved model to remove.")
-            return
-        if messagebox.askyesno("Remove model",f"Remove {model} from the picker? Your key and history stay saved.",
-                               parent=self.m.win,default="no"):
-            self.app.cloud.forget(p,model)
-            self.model_id.set("")
-            self.sync()
-            self.m.status.set("Removed from the picker.")
-
-def review_api(app,cfg,prior,text,memory):
-    # Review the exact frozen prompt. The worker never rebuilds or expands it.
-    if not app.cloud.vault.read(cfg.provider):
-        raise ServiceError("Key missing. Open Models → Providers to reconnect.")
-    full=cloud_input(cfg,prior,text,memory)
-    win=app.dialog("Review cloud request",800)
-    win.geometry(f"790x{min(630,win.winfo_screenheight()-110)}")
-    win.minsize(570,390)
-    win.resizable(True,True)
-    app.label(win,f"Send to {cfg.provider}  ·  {PROVIDERS[cfg.provider][0]}")
-    tk.Label(win,text=cfg.model_id+"   ·   Subject to provider billing and data policies.",fg="#ffcf87",
-             bg="#2b2a2e",font=("Segoe UI",10),anchor="w").pack(fill="x",padx=18)
-    approved=[]
-    include=tk.BooleanVar(value=True)
-    chosen=[full]
-    bar=tk.Frame(win,bg="#2b2a2e")
-    bar.pack(side="bottom",fill="x",padx=18,pady=(6,14))
-    app.button(bar,f"Send to {cfg.provider}",lambda:(approved.append(chosen[0]),win.destroy()),True).pack(side="right")
-    cancel=app.button(bar,"Cancel",win.destroy)
-    cancel.pack(side="right",padx=8)
-    if prior:
-        tk.Checkbutton(win,text="Include earlier chat messages and any prior excerpts that fit",variable=include,
-                       bg="#2b2a2e",fg="white",activebackground="#2b2a2e",activeforeground="white",
-                       selectcolor="#4a464e",font=("Segoe UI",10)).pack(anchor="w",padx=15,pady=(6,0))
-    info=tk.StringVar()
-    note=tk.Label(win,textvariable=info,bg="#2b2a2e",fg="#d7c4f3",font=("Segoe UI",10),anchor="w",justify="left")
-    note.pack(fill="x",padx=18,pady=5)
-    note.bind("<Configure>",lambda e:note.configure(wraplength=max(300,e.width-10)))
-    view=ScrolledText(win,bg="#363539",fg="#faf7f2",wrap="word",bd=0,padx=12,pady=8,font=("Segoe UI",11),height=5)
-    view.pack(fill="both",expand=True,padx=18)
-    view.tag_configure("role",foreground="#a9dbc1",font=("Segoe UI Semibold",10))
-    def refresh(*_):
-        chosen[0]=full if include.get() else cloud_input(cfg,prior,text,memory,False)
-        system,msgs,refs,counts,size=chosen[0]
-        earlier=counts["prior_used"]
-        parts=[f'~{size:,} input',f'{cfg.reply:,} max reply',f'{earlier} earlier exchange'+('' if earlier==1 else 's')]
-        if counts["summarized_turns"]:
-            parts.append("earlier summary")
-        if counts["prior_omitted"]:
-            parts.append(f'{counts["prior_omitted"]} omitted')
-        if refs.get("references"):
-            parts.append("attached text")
-        if refs.get("journal_sources"):
-            parts.append(f'{len(refs["journal_sources"])} journal excerpts')
-        info.set("   ·   ".join(parts))
-        view.configure(state="normal")
-        view.delete("1.0","end")
-        for msg in [dict(role="system",content=system)]+msgs:
-            view.insert("end",msg["role"].upper()+"\n","role")
-            view.insert("end",msg["content"]+"\n\n",())
-        view.configure(state="disabled")
-        view.yview_moveto(0)
-    include.trace_add("write",refresh)
-    refresh()
-    cancel.focus_set()
-    app.root.wait_window(win)
-    return approved[0] if approved else None
+            if not active:
+                self.app.switch_model(model.name)
+            self.app.input.focus_set()
+        btn = tool(content, ("◉   " if active else "○   ") + name, choose, fg="#e7dcfb" if active else INK,
+                   hover="#4c435c" if active else "#413e46", bold=True, size=11, anchor="w", padx=0, pady=0)
+        btn.grid(row=0, column=0, sticky="ew")
+        for j, (_, field) in enumerate(columns, 1):
+            content.columnconfigure(j, minsize=col_width)
+            value = model_file_size(model) if field == "size" else f"{getattr(model, field):,}"
+            label = tk.Label(content, text=value, font=self.numeric_font, bg=bg,
+                             fg="#ffbcaa" if value == "Missing" else "#e8e0f4" if active else "#ccc6d2")
+            label.grid(row=0, column=j, sticky="e")
+            label.bind("<Button-1>", choose)
+        content.bind("<Button-1>", choose)
+        row.configure(cursor="hand2")
+        row.bind("<Button-1>", choose)
+        row.bind("<Enter>", lambda e: row.paint(bg, ACCENT))
+        row.bind("<Leave>", lambda e: row.paint(bg, edge))
 
 
 class ModelManager:
@@ -2344,7 +1788,7 @@ class ModelManager:
         self.running = self.closing = self.exit_app = False
         self.actions = []
         self.files = []
-        self.status = tk.StringVar(value="My models run locally. Add optional cloud models under Providers.")
+        self.status = tk.StringVar(value="Changes to limits take effect on the next reply.")
         footer = self.row(win, "bottom")
         self.done = app.small_button(footer,"Close",self.close)
         self.done.pack(side="right")
@@ -2362,11 +1806,6 @@ class ModelManager:
         self.build_hub()
         self.build_tests()
         self.refresh(app.choices.get())
-        self.providers=ProvidersTab(self)
-        if isinstance(app.model,CloudModel):
-            self.tabs.select(self.providers.page)
-        else:
-            self.status.set("Local chat is the default. To connect OpenAI, Claude or Grok, open Providers.")
         self.timer = win.after(80,self.poll)
 
     def row(self,parent,side="top"):
@@ -2416,19 +1855,17 @@ class ModelManager:
         models = self.library.models
         self.tree.delete(*self.tree.get_children())
         for i,cfg in enumerate(models.values()):
-            try:
-                size = f"{Path(cfg.path).stat().st_size/2**30:.2f} GiB"
-            except OSError:
-                size = "Missing"
+            size = model_file_size(cfg)
             self.tree.insert("","end",iid=str(i),values=(cfg.name,cfg.architecture,size,
                              f"{cfg.context:,}",f"{cfg.reply:,}",f"{cfg.inputs:,}",
                              "Yes" if cfg.name==self.library.default else ""))
-        for i,choice in enumerate(self.pickers):
+        pair = list(models)
+        if name in models:
+            pair.remove(name)
+            pair.insert(0, name)
+        for i, choice in enumerate(self.pickers):
             choice.configure(values=list(models))
-            if not models:
-                choice.set("")
-            elif choice.get() not in models:
-                choice.current(i % len(models))
+            choice.set(pair[i % len(pair)] if pair else "")
         self.app.refresh_choices()
         if not models:
             self.item = None
@@ -2655,8 +2092,6 @@ class ModelManager:
             self.status.set(data)
             if self.kind=="list":
                 self.remote_info.set("Check the repository name and your internet connection.")
-        elif self.kind=="api_list":
-            self.providers.listed(data)
         elif self.kind=="list":
             self.files=data
             for i,item in enumerate(data):
@@ -3252,7 +2687,7 @@ def usage_model(rows):
     result={}
     for t in rows:
         run=t.get("run") or {}
-        key=(run.get("provider","Local"),run.get("model",t.get("fallback","Local")))
+        key = run.get("model",t.get("fallback","Unknown"))
         result.setdefault(key,[]).append(t)
     return result
 
@@ -3266,36 +2701,12 @@ def history_calls(db):
         for call in json.loads(item[4] or "[]"):
             yield dict(run=run,usage=call["usage"],state=call["state"])
 
-def spend(rows):
-    money=Decimal(0)
-    missing=0
-    for t in rows:
-        if t["run"].get("provider"):
-            cost=t["usage"].get("api_cost_usd")
-            if cost is None:
-                missing+=1
-            else:
-                money+=Decimal(str(cost))
-    return float(money),missing
-
-def cost_text(rows):
-    dollars,missing=spend(rows)
-    if missing==len(rows) and missing:
-        return "Unpriced"
-    return usd(dollars)+(f" + {missing} unknown" if missing else "")
-
-def call_price(t):
-    if not t["run"].get("provider"):
-        return "$0.00"
-    u=t["usage"]
-    return ("~" if u.get("cost_basis")=="estimated" else "")+usd(u.get("api_cost_usd"))
-
 def usage_overview(app,parent,scope,current):
     top=tk.Frame(parent,bg="#2b2a2e")
     top.pack(fill="x",padx=18,pady=(16,5))
     boxes=[]
-    for i,name in enumerate(("Calls","Tokens","Avg first text","Avg elapsed","API spend · USD")):
-        top.columnconfigure(i,weight=2 if i==4 else 1,uniform="metrics")
+    for i,name in enumerate(("Calls","Tokens","Avg first text","Avg elapsed","Local compute")):
+        top.columnconfigure(i,weight=1,uniform="metrics")
         cell=tk.Frame(top,bg="#363539",padx=10,pady=8)
         cell.grid(row=0,column=i,sticky="nsew",padx=(0,5))
         tk.Label(cell,text=name,bg="#363539",fg="#b7b1bb",font=("Segoe UI",10)).pack(anchor="w")
@@ -3306,29 +2717,34 @@ def usage_overview(app,parent,scope,current):
     note=tk.Label(parent,bg="#2b2a2e",anchor="w",justify="left",fg="#b7b1bb",font=("Segoe UI",10))
     note.pack(side="bottom",fill="x",padx=18,pady=(6,15))
     note.bind("<Configure>",lambda e:note.configure(wraplength=max(360,e.width-10)))
-    tree=app.table(parent,[("Provider",91),("Model",201),("Calls",52),("Input",65),("Output",65),
-                           ("First text",88),("Elapsed",83),("API cost",135),("Local compute",112)])
+    tree=app.table(parent,[("Model",245),("Calls",55),("Input",82),("Output",82),
+                           ("First text",90),("Elapsed",85),("Avg tok/s",88),("Compute",110)])
     def avg(rows,k):
         values=[t["usage"][k] for t in rows if t["usage"].get(k) is not None]
         return duration(sum(values)/len(values)) if values else "—"
     def num(rows,k):
         return sum(t["usage"].get(k) or 0 for t in rows)
+    def compute(rows):
+        values = [r["usage"].get("compute_ms") for r in rows]
+        return duration(sum(v for v in values if v is not None)) if any(v is not None for v in values) else "—"
+
     def render(*_):
         rows=list(history_calls(app.history.db)) if scope.get()=="All saved chats" else current
         tree.delete(*tree.get_children())
         for var,value in zip(boxes,(len(rows),f'{num(rows,"total_tokens"):,}',avg(rows,"first_text_ms"),
-                                    avg(rows,"elapsed_ms"),cost_text(rows))):
+                                    avg(rows,"elapsed_ms"),compute(rows))):
             var.set(value)
-        for (p,name),group in usage_model(rows).items():
-            tree.insert("","end",values=(p,name.removeprefix(p+" · "),len(group),
+        for name,group in usage_model(rows).items():
+            rates = [r["usage"]["tokens_per_second"] for r in group
+                     if r["usage"].get("tokens_per_second") is not None and not r["run"].get("provider")]
+            tree.insert("","end",values=(name,len(group),
                         f'{num(group,"prompt_tokens"):,}',f'{num(group,"output_tokens"):,}',
-                        avg(group,"first_text_ms"),avg(group,"elapsed_ms"),cost_text(group),
-                        duration(num(group,"compute_ms")) if p=="Local" else "—"))
+                        avg(group,"first_text_ms"),avg(group,"elapsed_ms"),
+                        f"{sum(rates)/len(rates):.1f}" if rates else "—", compute(group)))
         missing=sum(t["usage"].get("prompt_tokens") is None for t in rows)
         note.configure(text=("Includes saved chat and summary calls. " if rows else "Send a message to see usage. ")+
                        (f"{missing} without counts. " if missing else "")+
-                       "Times are averages per measured call. API spend combines reported and estimated fees. "
-                       "Unknown costs are excluded. Local inference has no API fee. Deleting chats removes their usage.")
+                       "First text, elapsed and speed are per-call averages. Compute sums measured local inference time.")
     scope.trace_add("write",render)
     render()
 
@@ -3358,14 +2774,13 @@ def usage_window(app):
 
 
 class Chat:
-    def __init__(self, root, db_path=DB_PATH, vault=None):
+    def __init__(self, root, db_path=DB_PATH):
         self.root = root
         self.busy = False
         if db_path == DB_PATH:
             DATA_DIR.mkdir(parents=True, exist_ok=True)
         self.history = History(db_path)
         self.library = ModelLibrary(self.history.db)
-        self.cloud = ProviderLibrary(self.history.db, vault)
         self.manager = None
         installed = set(tkfont.families(root))
         self.chat_fonts = tuple(f for f in CHAT_FONTS if f in installed) or ("Consolas",)
@@ -3424,7 +2839,9 @@ class Chat:
                            ("KP_Subtract",-1),("0",0),("KP_0",0)):
             root.bind(f"<Control-{key}>",lambda event,d=delta:self.zoom(d))
         for key,func in (("n",self.new.invoke),("h",self.browse.invoke),("j",self.journal_button.invoke),
-                         ("b",self.toggle_sidebar),("comma",self.show_appearance)):
+                         ("r",self.resume_latest),
+                         ("b",self.toggle_sidebar),("m",self.models_button.invoke),
+                         ("k",self.compare_button.invoke),("comma",self.show_appearance)):
             root.bind("<Control-"+key+">",lambda e,cmd=func:(cmd(),"break")[1])
         root.bind("<Escape>",lambda e:(self.hide_overlay(),self.input.focus_set()))
         self.input.bind("<Return>",self.enter)
@@ -3433,9 +2850,9 @@ class Chat:
         self.bind_clipboard(self.log,transcript=True)
         self.bind_clipboard(self.input)
         root.protocol("WM_DELETE_WINDOW", self.close)
-        recent = self.history.recent()
-        self.open_chat(recent[0] if recent else None)
-        self.engine = Engine(self.cloud.vault)
+        # Start privately on the model list. Resume the last conversation on demand.
+        self.open_chat(None)
+        self.engine = Engine()
         self.poll_id = root.after(30, self.poll)
 
     def make_sidebar(self):
@@ -3460,18 +2877,21 @@ class Chat:
             w.pack(side="bottom" if bottom else "top",fill="x",padx=9,pady=1)
             self.navigation.append((w,label,key))
             return w
+        self.models_button=nav("Models","cube",self.show_models,"Ctrl+M")
+        self.compare_button=nav("Compare","meter",self.show_compare,"Ctrl+K")
+        self.audit=nav("Usage","usage",self.show_usage)
+        tk.Frame(side,height=1,bg=RULE).pack(fill="x",padx=17,pady=9)
         self.browse=nav("History","history",self.show_history,"Ctrl+H")
         self.journal_button=nav("Journal","book",self.show_journal,"Ctrl+J")
-        self.models_button=nav("Models","cube",self.show_models)
-        self.audit=nav("Usage","usage",self.show_usage)
         tk.Frame(side,height=11,bg=RAIL).pack(side="bottom")
         self.appearance_button=nav("Appearance","appearance",self.show_appearance,"Ctrl+,",True)
-        self.providers_button=nav("Providers","plug",lambda:self.show_models(True),bottom=True)
         tk.Frame(side,height=1,bg=RULE).pack(side="bottom",fill="x",padx=17,pady=11)
         self.recents=tk.Frame(side,bg=RAIL)
         tk.Frame(self.recents,height=1,bg=RULE).pack(fill="x",padx=17,pady=(14,11))
         self.recent_toggle=tool(self.recents,"Recent chats",self.toggle_recents,
                                 fg=QUIET,hover="#252428",anchor="w",bold=True,padx=11)
+        self.resume=tool(self.recents,"Resume last chat",self.resume_latest,
+                         self.icons["chat"],fg="#e3d5f6",hover="#403d44",anchor="w",padx=11)
         self.recent_toggle.pack(fill="x",padx=9,pady=(0,4))
         self.recent_list=tk.Frame(self.recents,bg=RAIL)
         self.recent_list.pack(fill="both",expand=True)
@@ -3485,6 +2905,14 @@ class Chat:
                     self.tip.lift()
             w.bind("<Enter>",show,add="+")
             w.bind("<Leave>",lambda e:self.tip.place_forget(),add="+")
+
+    def resume_latest(self):
+        if self.busy or self.reading or self.unsaved:
+            return
+        recent = self.history.recent()
+        if recent:
+            self.open_chat(recent[0])
+            self.hide_overlay()
 
     def toggle_recents(self):
         self.recent_private=not self.recent_private
@@ -3513,6 +2941,10 @@ class Chat:
             child.destroy()
         if self.compact or self.recent_size<1:
             return
+        if not self.current:
+            self.resume.pack(fill="x",padx=9,pady=(0,4),before=self.recent_toggle)
+        else:
+            self.resume.pack_forget()
         self.recent_toggle.configure(text="Show recent chats  ›" if self.recent_private else "Recent chats  ˅")
         if self.recent_private:
             return
@@ -3558,13 +2990,14 @@ class Chat:
         self.model_bar=bar=tk.Frame(top,bg=SHELL)
         bar.grid(row=0,column=0,sticky="w",padx=(21,0),pady=12)
         top.columnconfigure(0,weight=1)
-        self.choices=ttk.Combobox(bar,values=list(self.model_choices()),state="readonly",
-                                   width=17,style="Model.TCombobox",font=(BOLD,12),cursor="hand2")
+        self.model_font = tkfont.Font(family=BOLD, size=12)
+        self.choices=ttk.Combobox(bar,values=list(self.library.models),state="readonly",
+                                   width=17,style="Model.TCombobox",font=self.model_font,cursor="hand2")
         self.choices.set(self.library.default)
         self.choices.pack(side="left",padx=(0,10))
         self.choices.bind("<MouseWheel>",lambda e:"break")
         def full_name(event):
-            if len(self.choices.get())>int(self.choices["width"]):
+            if self.model_font.measure(self.choices.get()) > self.choices.winfo_width() - 32:
                 self.tip.configure(text=self.choices.get())
                 self.tip.place(x=self.choices.winfo_rootx()-self.root.winfo_rootx(),y=47)
                 self.tip.lift()
@@ -3572,9 +3005,9 @@ class Chat:
         for ev in ("<Leave>","<ButtonPress-1>"):
             self.choices.bind(ev,lambda e:self.tip.place_forget())
         self.choices.bind("<<ComboboxSelected>>",lambda e:self.switch_model(self.choices.get()))
-        self.route=tool(bar,"Local",lambda:self.show_models(True),self.icons["local"],
-                        fg="#a9dbc1",padx=5,pady=4,bold=True)
-        self.route.pack(side="left")
+        self.local_status=tool(bar,"On device",self.show_models,self.icons["local"],
+                               fg="#a9dbc1",padx=5,pady=4,bold=True)
+        self.local_status.pack(side="left")
         self.dashboard=Dashboard(top,self.icons["meter"])
         tk.Frame(top,height=1,bg=RULE).grid(row=2,column=0,columnspan=2,sticky="ew")
 
@@ -3592,27 +3025,7 @@ class Chat:
         for tag,color in (("you","#f0ede9"),("bot","#d7c4f3"),("error","#ffa89d")):
             self.log.tag_config(tag,foreground=color,font=(BOLD,11),spacing1=4,spacing3=7)
         self.log.tag_config("bot",spacing1=17)
-        self.welcome=tk.Frame(page,bg=SHELL)
-        self.greeting=tk.Frame(self.welcome,bg=SHELL)
-        self.greeting.pack()
-        self.prompt_label=tk.Label(self.greeting,text="How can I help?",font=(MONO,21),bg=SHELL,fg=INK)
-        self.prompt_label.pack(side="left")
-        tk.Frame(self.greeting,width=14,height=3,bg=ACCENT).pack(side="left",anchor="s",pady=(0,6))
-        self.starters=tk.Frame(self.welcome,bg=SHELL)
-        self.starters.pack(pady=(12,0))
-        prompts=(("Draft a message","Help me draft a message about "),
-                 ("Explain code","Explain how this code works and suggest improvements.\n\n"),
-                 ("Plan a project","Help me plan a project. My goal is to "))
-        for title,prompt in prompts:
-            action=tool(self.starters,title,lambda p=prompt:self.start_prompt(p),fg="#d7c4f3",
-                        hover="#403d44",padx=10,pady=4)
-            action.pack(side="left",padx=3)
-
-    def start_prompt(self,prompt):
-        if self.input.compare("end-1c","==","1.0"):
-            self.input.insert("1.0",prompt)
-        self.input.focus_set()
-        self.input.see("insert")
+        self.shelf = ModelShelf(page, self)
 
     def on_log_resize(self,event):
         if self.was_at_bottom and self.turns and not self.rendering_history:
@@ -3662,7 +3075,7 @@ class Chat:
                            insertbackground=ACCENT,selectbackground="#665579",selectforeground="white",
                            padx=1,pady=1,font=(UI,12))
         self.input.pack(fill="x",padx=17,pady=(14,7))
-        self.placeholder=tk.Label(self.input,text=f"Message {APP_NAME}…",font=(UI,12),fg="#b7b1bb",cursor="xterm",bd=0)
+        self.placeholder=tk.Label(self.input,text="Enter a prompt…",font=(UI,12),fg="#b7b1bb",cursor="xterm",bd=0)
         self.placeholder.bind("<Button-1>",lambda e:self.input.focus_set())
         self.input.bind("<Configure>", self.schedule_composer)
         self.input.bind("<FocusIn>", self.schedule_composer)
@@ -3747,7 +3160,7 @@ class Chat:
             self.sidebar_button.pack_configure(padx=17 if compact else 13)
             for w,label,_ in self.navigation:
                 w.configure(text="" if compact else label,anchor="center" if compact or w is self.new else "w")
-                w.pack_configure(ipady=(5 if w is self.new else 9) if compact else 0)
+                w.pack_configure(ipady=(4 if w is self.new else 7) if compact else 0)
                 if w is not self.new:
                     w.configure(padx=6 if compact else 12)
                 else:
@@ -3764,14 +3177,17 @@ class Chat:
         self.log.lower()
         self.fit_header(available)
         self.fit_tools(available-2*margin)
-        self.fit_welcome(available,height)
         self.schedule_composer()
 
     def fit_header(self,width):
-        stacked=width<813
-        longest=max(map(len,self.choices["values"]),default=0)
-        target=max(14,min(24,longest),min(34,len(self.choices.get())+1))
-        chars=min(target,max(13,(width-(220 if stacked else 611))//11))
+        # A combobox measures width in zeros. Leave room for the status and live metrics.
+        digit = max(1, self.model_font.measure("0"))
+        stacked = width < 813
+        room = width - (195 if stacked else 545)
+        selected = self.model_font.measure(self.choices.get()) // digit + 2
+        longest = max(map(len, self.choices["values"]), default=0)
+        target = max(14, min(24, longest), min(40, selected))
+        chars = min(target, max(13, room // digit))
         if (stacked,chars)==self.header_size:
             return
         self.header_size=stacked,chars
@@ -3781,19 +3197,7 @@ class Chat:
         if stacked:
             strip.grid(row=1,column=0,columnspan=2,sticky="w",padx=14,pady=(0,5))
         else:
-            strip.grid(row=0,column=1,sticky="e",padx=(5,19))
-
-    def fit_welcome(self,width,height):
-        if self.turns or self.recall:
-            self.welcome.place_forget()
-            return
-        if width>=535 and height>=485:
-            if not self.starters.winfo_manager():
-                self.starters.pack(pady=(12,0))
-        else:
-            self.starters.pack_forget()
-        self.welcome.place(relx=.5,rely=.5,anchor="center")
-        self.welcome.lift()
+            strip.grid(row=0,column=1,columnspan=1,sticky="e",padx=(5,19))
 
     def fit_tools(self,width):
         close=width<625
@@ -3831,8 +3235,7 @@ class Chat:
         top = self.log.index("@0,0")
         self.reply.set_appearance(settings)
         self.reading_area.configure(bg=bg)
-        for widget in (self.welcome,self.greeting,self.prompt_label,self.starters,*self.starters.winfo_children()):
-            widget.configure(bg=bg)
+        self.shelf.refresh()
         for child in self.log.winfo_children():
             if isinstance(child,tk.Frame):
                 child.configure(bg=bg)
@@ -3911,6 +3314,14 @@ class Chat:
         self.button(bar, "Defaults", reset).pack(side="left")
         self.button(bar, "Apply", apply, True).pack(side="right")
         self.button(bar, "Cancel", win.destroy).pack(side="right", padx=8)
+        def releases():
+            try:
+                os.startfile(RELEASES_URL)
+            except OSError:
+                messagebox.showinfo("Relay releases", RELEASES_URL, parent=win)
+
+        tool(win, f"Relay {APP_VERSION}   ·   Check for updates on GitHub ↗", releases,
+             fg=ACCENT, padx=0).pack(side="bottom", anchor="w", padx=18)
         tk.Label(win, text="All chats     ·     Ctrl + and Ctrl − to zoom     ·     Ctrl 0 to reset size",
                  font=("Segoe UI",10), bg="#2b2a2e", fg="#b7b1bb").pack(side="bottom",anchor="w",padx=18)
         preview = ScrolledText(win, wrap="word", height=1, width=1, state="disabled", bd=0,
@@ -3938,42 +3349,61 @@ class Chat:
 
     @property
     def model(self):
-        return self.model_choices().get(self.choices.get(), NO_MODEL)
-
-    def model_choices(self):
-        return {**self.library.models,**self.cloud.models}
+        return self.library.models.get(self.choices.get(), NO_MODEL)
 
     def refresh_choices(self):
-        choices=self.model_choices()
-        self.choices.configure(values=list(choices))
-        if self.choices.get() not in choices:
+        self.choices.configure(values=list(self.library.models))
+        if self.choices.get() not in self.library.models:
             self.switch_model(self.library.default)
         else:
-            self.route_label()
+            self.update_selection()
             self.schedule_preview()
 
-    def route_label(self):
-        if self.model is NO_MODEL:
-            self.route.configure(text="  No model",image=self.icons["local"],fg="#cab8ef")
-            self.action.configure(text="  Models",image=self.icons["local"])
-            self.placeholder.configure(text="Choose a model to start…")
-            self.fit_header(self.main.winfo_width())
-            return
-        remote=isinstance(self.model,CloudModel)
-        self.route.configure(text="  Cloud · Review" if remote else "  Local",
-                             image=self.icons["cloud" if remote else "local"],
-                             fg="#ffcf87" if remote else "#a9dbc1")
+    def update_selection(self):
+        empty = self.model is NO_MODEL
+        if empty:
+            self.choices.pack_forget()
+        elif not self.choices.winfo_manager():
+            self.choices.pack(side="left", before=self.local_status, padx=(0,10))
+        self.local_status.configure(text="  Model library" if empty else "  On device",
+                                    image=self.icons["cube" if empty else "local"], fg=ACCENT if empty else "#a9dbc1")
         if not self.busy:
-            self.action.configure(text="  Review" if remote else "  Send",image=self.icons["send"])
-        self.placeholder.configure(text="Draft for review…" if remote else f"Message {APP_NAME}…")
+            self.action.configure(text="  Add model" if empty else "  Send",
+                                  image=self.icons["new" if empty else "send"])
+            self.choices.configure(state="disabled" if empty or self.reading else "readonly")
+        self.placeholder.configure(text="Draft a prompt…" if empty else "Enter a prompt…")
         self.fit_header(self.main.winfo_width())
+        self.shelf.refresh()
 
-    def show_models(self,providers=False):
-        if not (self.busy or self.reading or self.unsaved):
-            self.manager = ModelManager(self)
-            if providers:
-                self.manager.tabs.select(self.manager.providers.page)
-                self.manager.status.set("Save a key, then test it or enter an API model ID. Only Test contacts the provider here.")
+    def show_models(self, page="local"):
+        if self.busy or self.reading or self.unsaved:
+            return
+        if self.manager:
+            self.manager.win.lift()
+            return
+        self.manager = ModelManager(self)
+        manager = self.manager
+        manager.tabs.select({"local": manager.local, "hub": manager.hub, "tests": manager.tests}[page])
+        return manager
+
+    def import_model(self):
+        manager = self.show_models()
+        if manager:
+            manager.import_file()
+
+    def show_compare(self):
+        if not self.library.models:
+            self.show_models()
+            return
+        manager = self.show_models("tests")
+        if not manager:
+            return
+        draft = self.input.get("1.0", "end-1c")
+        if draft.strip():
+            manager.question.delete("1.0", "end")
+            manager.question.insert("1.0", draft)
+        manager.status.set("Runs models one at a time. Only the comparison prompt is used.")
+        manager.question.focus_set()
 
     def release_model(self):
         if self.preview_id is not None:
@@ -3985,11 +3415,11 @@ class Chat:
 
     def switch_model(self, name):
         self.release_model()
-        self.choices.configure(values=list(self.model_choices()))
+        self.choices.configure(values=list(self.library.models))
         self.choices.set(name)
-        self.route_label()
+        self.update_selection()
         self.schedule_preview()
-        self.status.set("Ready · " + name[:32])
+        self.status.set("Ready" if self.model is not NO_MODEL else "No model selected")
         self.input.focus_set()
 
     def meter(self, size, limit=None, too_long=False):
@@ -4022,7 +3452,7 @@ class Chat:
         if self.busy:
             return
         if self.model is NO_MODEL:
-            self.meter_text.set("Open Models to import a GGUF file or download one.")
+            self.meter_text.set("No model selected")
             self.fraction = 0
             self.paint_gauge()
             return
@@ -4034,19 +3464,9 @@ class Chat:
             self.paint_gauge()
             return
         if not prior and not question and not self.files and self.profile == DEFAULT_PROFILE and not self.recall:
-            self.meter_text.set(f"Input   {self.model.inputs:,} available   ·   {self.model.reply:,} for reply")
+            self.meter_text.set(f"{self.model.inputs:,} input   ·   {self.model.reply:,} max reply")
             self.fraction = 0
             self.paint_gauge()
-            return
-        if isinstance(self.model,CloudModel):
-            estimate=cloud_size(question)+cloud_size(memory["text"])+24
-            estimate+=sum(cloud_size(q)+cloud_size(a)+18 for q,a in prior[memory["covered"]:])
-            estimate+=sum(cloud_size(f["text"]) for f in self.files)
-            self.fraction=min(1,estimate/self.model.inputs)
-            self.gauge_color="#ffcf87" if self.fraction>.8 else ACCENT
-            self.paint_gauge()
-            self.meter_text.set(f'~{estimate:,} / {self.model.inputs:,} input  ·  '+
-                ("Review excerpts" if self.files or self.recall or self.fraction>=1 else f"{self.model.reply:,} max reply"))
             return
         self.meter_text.set("Counting input…")
         self.engine.preview(self.model, self.serial, prior, question or ("Summarize the attached documents." if self.files else ""), memory)
@@ -4163,7 +3583,7 @@ class Chat:
             messagebox.showinfo("Attachment limit","Attach up to four files per message.",parent=self.root)
             return
         self.reading = True
-        for w in (self.attach,self.action,self.review,self.new,self.browse,self.choices,self.models_button):
+        for w in (self.attach,self.action,self.review,self.new,self.browse,self.choices,self.models_button,self.compare_button,self.local_status):
             w.configure(state="disabled")
         self.status.set("Reading attachments…")
         threading.Thread(target=extract_in_worker, args=(paths,self.imports),daemon=True).start()
@@ -4244,9 +3664,6 @@ class Chat:
                             padx=18, pady=15, font=self.reply.body, spacing2=self.log.cget("spacing2"),
                             spacing3=self.log.cget("spacing3"))
         view.pack(fill="both", expand=True, padx=18, pady=(2, 16))
-        if isinstance(self.model,CloudModel):
-            view.insert("end","Cloud requests can include an existing local summary and recent exchanges that fit. "
-                        "Review the exact text before sending. Cloud models do not create automatic summaries.\n\n")
         if self.model is NO_MODEL and not memory["text"]:
             view.insert("end", "Choose a local model to set the conversation budget.")
             view.configure(state="disabled")
@@ -4277,10 +3694,9 @@ class Chat:
         self.schedule_preview()
         stats = totals(self.turns)
         if not self.turns:
-            self.summary.set("History saved on this PC")
+            self.summary.set("Saved on this PC")
         else:
-            calls=list(audit_rows(self.turns))
-            tail=cost_text(calls)+" API" if any(t["run"].get("provider") for t in calls) else duration(stats["compute_ms"])+" compute"
+            tail=duration(stats["compute_ms"])+" local compute"
             self.summary.set(f'Chat   {stats["total_tokens"]:,} tokens   ·   {tail}')
         self.audit.configure(state="disabled" if self.busy else "normal")
 
@@ -4450,21 +3866,15 @@ class Chat:
         if turn["error"]:
             self.append(("\n" if turn["answer"] else "") + turn["error"], "error")
         parts = [] if state == "complete" else [STATES[state]]
-        if turn["details"].get("run",{}).get("provider"):
-            parts.append(duration(u.get("elapsed_ms"))+" elapsed")
-            if u.get("prompt_tokens") is None:
-                parts.append("Provider usage unknown")
-            else:
-                parts.extend([f'{u["prompt_tokens"]:,} in',f'{u["output_tokens"]:,} out',
-                              call_price({"run":turn["details"]["run"],"usage":u})+" "+u["cost_basis"]])
-            if u.get("prior_omitted"):
-                parts.append(f'{u["prior_omitted"]} omitted')
-        elif u.get("prompt_tokens") is not None:
-            parts.extend([f'{u["prompt_tokens"]:,} in', f'{u["output_tokens"]:,} out',
-                          f'{duration(u["compute_ms"])} compute'])
+        if u.get("prompt_tokens") is not None:
+            parts.extend([f'{u["prompt_tokens"]:,} in', f'{u["output_tokens"]:,} out'])
+            if u.get("compute_ms") is not None:
+                parts.append(f'{duration(u["compute_ms"])} compute')
+            elif u.get("elapsed_ms") is not None:
+                parts.append(f'{duration(u["elapsed_ms"])} elapsed')
             if u.get("summarized_turns"):
                 parts.append(f'{u["summarized_turns"]} summarized')
-            if u["prior_omitted"]:
+            if u.get("prior_omitted"):
                 parts.append(f'{u["prior_omitted"]} older turns outside context')
         else:
             parts.append("Usage unavailable")
@@ -4532,13 +3942,12 @@ class Chat:
             self.to_bottom()
         self.recent_private = self.hide_titles or not bool(chat)
         self.refresh_sidebar()
-        self.fit_welcome(self.main.winfo_width(),self.root.winfo_height())
 
         self.input.delete("1.0", "end")
         if chat:
             self.input.insert("1.0", self.drafts.get(chat["id"], ""))
         self.reply.reset()
-        self.route_label()
+        self.update_selection()
         self.status.set("Using local default" if chat and chat["model"] != self.choices.get() else "Ready")
         self.update_summary()
         self.input.focus_set()
@@ -4550,7 +3959,7 @@ class Chat:
         if self.blank_draft and not (self.busy or self.unsaved or self.reading):
             draft,self.files,self.profile,model=self.blank_draft
             self.blank_draft=None
-            if model in self.model_choices() and model!=self.choices.get():
+            if model in self.library.models and model!=self.choices.get():
                 self.switch_model(model)
             self.input.insert("1.0",draft)
             self.update_tools()
@@ -4567,23 +3976,23 @@ class Chat:
         self.busy = busy
         if busy:
             self.dashboard.rate(None, True)
-        for w in (self.new, self.browse, self.audit, self.attach, self.review, self.persona, self.models_button, self.journal_button):
+        for w in (self.new, self.browse, self.audit, self.attach, self.review, self.persona,
+                  self.models_button, self.compare_button, self.journal_button, self.local_status):
             w.configure(state="disabled" if busy else "normal")
-        self.choices.configure(state="disabled" if busy else "readonly")
-        self.action.configure(text="  Stop" if busy else "  Review" if isinstance(self.model,CloudModel) else "  Send",
-                              image=self.icons["stop" if busy else "send"])
-        self.providers_button.configure(state="disabled" if busy else "normal")
+        if busy:
+            self.choices.configure(state="disabled")
+            self.action.configure(text="  Stop",image=self.icons["stop"])
+        else:
+            self.update_selection()
         for row in self.recent_list.winfo_children():
             for button in row.winfo_children():
                 button.configure(state="disabled" if busy else "normal")
-        self.route.configure(state="disabled" if busy else "normal")
 
     def send(self, branch=None, index=None, replacement=None):
         if self.reading:
             return
         if self.busy:
             self.engine.stop.set()
-            self.engine.api.interrupt()
             self.status.set("Stopping…")
             return
         if self.unsaved:
@@ -4601,26 +4010,12 @@ class Chat:
         if len(text) > self.model.characters:
             self.status.set("Please send a shorter message.")
             return
-        selected=self.model
-        approved=None
-        if isinstance(selected,CloudModel):
-            try:
-                prior,memory=self.request_context(files,self.turns[:index])
-                approved=review_api(self,selected,prior,text,memory)
-            except (ValueError,ServiceError,sqlite3.Error) as exc:
-                messagebox.showerror("Message not sent",str(exc),parent=self.root)
-                return
-            if not approved or self.model!=selected:
-                self.status.set("Cancelled · Nothing sent")
-                return
         self.started = time.perf_counter()
         model = self.choices.get()
         try:
             chat, t = self.history.start(self.current, self.turns[:index], model, text, branch, self.profile, files, self.model, self.recall)
             if branch:
                 self.open_chat(chat, self.history.load(chat["id"])[:-1])
-                if approved:
-                    self.switch_model(selected.name)
                 self.recall=t["details"].get("journal")
                 self.update_tools()
             elif self.current and self.current["model"] != model:
@@ -4629,8 +4024,7 @@ class Chat:
         except sqlite3.Error as exc:
             messagebox.showerror("Message not sent", str(exc), parent=self.root)
             return
-        if not approved:
-            prior,memory=self.request_context(files)
+        prior,memory=self.request_context(files)
         self.files = []
         self.update_tools()
         if not self.turns:
@@ -4638,7 +4032,7 @@ class Chat:
             self.log.delete("1.0", "end")
             self.log.configure(state="disabled")
         self.turns.append(t)
-        self.welcome.place_forget()
+        self.shelf.place_forget()
         self.log.stop_motion()
         self.recent_private=self.hide_titles
         self.refresh_sidebar()
@@ -4653,12 +4047,7 @@ class Chat:
         self.status.set("Preparing reply…")
         self.checkpoint = self.started
         self.engine.stop.clear()
-        if approved:
-            # A local vocabulary preview may still be loading. Do not queue HTTPS behind it.
-            threading.Thread(target=self.engine.api.generate,
-                args=(selected,approved,self.engine.output,self.engine.stop,self.started),daemon=True).start()
-        else:
-            self.engine.jobs.put((selected,self.current["id"],prior,text,self.started,memory))
+        self.engine.jobs.put((self.model,self.current["id"],prior,text,self.started,memory))
 
     def finish_save(self):
         try:
@@ -4754,7 +4143,6 @@ class Chat:
         if self.busy:
             self.closing = True
             self.engine.stop.set()
-            self.engine.api.interrupt()
             self.status.set("Stopping and saving…")
             return
         if self.unsaved and not messagebox.askyesno("Unsaved reply", "Close and lose the unsaved reply?",
@@ -4951,13 +4339,13 @@ class Chat:
         detail = tk.StringVar()
         tk.Label(calls, textvariable=detail, bg="#2b2a2e", fg="#b7b1bb", anchor="w",
                  font=("Segoe UI", 10)).pack(fill="x", padx=18)
-        tree = self.table(calls, [("Turn ID", 66), ("Call", 96), ("Model", 134), ("API USD",94),("Status", 92), ("Input", 65), ("Reused", 72),
+        tree = self.table(calls, [("Turn ID", 66), ("Call", 96), ("Model", 220),("Status", 92), ("Input", 65), ("Reused", 72),
                                 ("Output", 65), ("Tok/s", 72), ("Compute", 88), ("First text", 90),
                                 ("Elapsed", 85), ("Check", 100)])
         for i, t in enumerate(rows):
             u = t["usage"]
             tree.insert("", "end", iid=str(i), values=(t["id"], t["kind"], t["run"].get("model",self.current["model"]),
-                        call_price(t), t["state"], u.get("prompt_tokens", "—"),
+                        t["state"], u.get("prompt_tokens", "—"),
                         u.get("cached_prompt", "—"), u.get("output_tokens", "—"), u.get("tokens_per_second") or "—",
                         duration(u.get("compute_ms")),
                         duration(u.get("first_text_ms")), duration(u.get("elapsed_ms")), verify(t)))
@@ -4967,7 +4355,7 @@ class Chat:
                 return
             t = rows[tree.index(tree.selection()[0])]
             u = t["usage"]
-            detail.set(f'{local_time(t["sent"])}  ·  {u.get("cost_basis","Local")}    ·    {u.get("fresh_prompt", "—")} fresh input    ·    '
+            detail.set(f'{local_time(t["sent"])}    ·    {u.get("fresh_prompt", "—")} fresh input    ·    '
                        f'{u.get("prior_used", "—")} full    ·    {u.get("summarized_turns", 0)} summarized'
                          f'    ·    {u.get("prior_omitted", "—")} omitted'
                          f'    ·    {t["run"].get("context", LIMIT):,} context / {t["run"].get("reply_limit", REPLY_LIMIT):,} reply')
@@ -5016,7 +4404,7 @@ class Chat:
 
 
 # Native-size transparent glyphs packed into one PNG, no imaging library at runtime.
-GLYPHS = {'history': 18, 'book': 18, 'usage': 18, 'cube': 18, 'plug': 18, 'appearance': 18, 'rail': 18, 'chat': 16, 'pin': 16, 'new': 18, 'send': 17, 'stop': 16, 'latest': 16, 'meter': 18, 'local': 13, 'cloud': 13, 'clip': 17, 'style': 17, 'paste': 16}
+GLYPHS = {'history': 18, 'book': 18, 'usage': 18, 'cube': 18, '_gap1': 18, 'appearance': 18, 'rail': 18, 'chat': 16, 'pin': 16, 'new': 18, 'send': 17, 'stop': 16, 'latest': 16, 'meter': 18, 'local': 13, '_gap2': 13, 'clip': 17, 'style': 17, 'paste': 16}
 GLYPH_PNG = (
     "iVBORw0KGgoAAAANSUhEUgAAAT8AAAASCAYAAAAt49n3AAAltElEQVR42u18aXRc1ZXut8+9twapSoNtWZ4HAth4wINKnsBI"
     "hSfZMTiEqMgjNJk6Q+dlptN5JN2vqvLSTYaGdCd5CYQkEBIIlBJiCGiwbKpkyYOkkuVBMraxjW3hQZM1q6Z7z34/qkouy5Is"
@@ -5157,6 +4545,13 @@ GLYPH_PNG = (
 
 
 if __name__ == "__main__":
+    # The windowed bootloader has no terminal. llama.cpp also uses the native
+    # descriptors during model loading. Preserve pipes redirected by a parent.
+    for stream, fd in (("stdout", 1), ("stderr", 2)):
+        if getattr(sys, stream) is None:
+            sink = open(os.devnull, "w", encoding="utf-8")
+            os.dup2(sink.fileno(), fd)
+            setattr(sys, stream, sink)
     if len(sys.argv) == 3 and sys.argv[1] == "--inspect-gguf":
         try:
             result = inspect_gguf(sys.argv[2])
@@ -5181,13 +4576,7 @@ if __name__ == "__main__":
     if test:
         root.withdraw()
     try:
-        if test:
-            class EmptyVault:
-                def read(self, provider):
-                    return ""
-            app = Chat(root, ":memory:", vault=EmptyVault())
-        else:
-            app = Chat(root)
+        app = Chat(root, ":memory:" if test else DB_PATH)
     except (OSError, sqlite3.Error, ValueError, KeyError) as exc:
         messagebox.showerror("History unavailable", f"Could not open local history.\n{exc}", parent=root)
         root.destroy()
@@ -5195,6 +4584,10 @@ if __name__ == "__main__":
     if test:
         try:
             # A withdrawn root cannot reveal controls clipped by the transcript.
+            errors = []
+            root.report_callback_exception = lambda _, exc, tb: errors.append(exc)
+            # UI tests use synthetic paths and should never load model weights.
+            app.engine.preview = lambda *args: None
             root.attributes("-alpha", 0)
             root.deiconify()
             for size in ("810x700", "1120x758", "1110x728", "570x440"):
@@ -5214,14 +4607,72 @@ if __name__ == "__main__":
                 assert app.input.winfo_height() == app.input.winfo_reqheight()
                 assert app.log.winfo_rooty() + app.log.winfo_height() <= app.input.winfo_rooty()
                 assert app.input.winfo_rooty() + app.input.winfo_height() <= app.action.winfo_rooty()
+                assert app.shelf.winfo_ismapped()
+                assert app.shelf.winfo_height() <= app.reading_area.winfo_height()
                 print("PASS message area", root.winfo_geometry(), flush=True)
-            assert app.model is NO_MODEL
-            app.show_models()
-            app.manager.win.attributes("-alpha", 0)
+
+            if not app.library.models:
+                assert app.model is NO_MODEL
+                app.show_models()
+                app.manager.win.attributes("-alpha", 0)
+                root.update()
+                assert not app.manager.tree.get_children()
+                app.manager.close()
+                print("PASS empty model library", flush=True)
+
+            root.geometry("1100x720")
+            for key in ("a", "b"):
+                app.library.add(ModelSpec("Example " + key, key + ".gguf", key*64, "test", 8192, 0))
+            app.refresh_choices()
+            item = next(m for m in app.library.models.values() if m.sha256 == "b"*64)
+            app.switch_model(item.name)
+            app.input.insert("1.0", "Compare this draft")
+            app.show_compare()
+            manager = app.manager
+            manager.win.attributes("-alpha", 0)
             root.update()
-            assert not app.manager.tree.get_children()
-            app.manager.close()
-            print("PASS empty model library", flush=True)
+            assert manager.tabs.select() == str(manager.tests)
+            assert len(manager.tabs.tabs()) == 3
+            assert manager.question.get("1.0", "end-1c") == "Compare this draft"
+            assert manager.pickers[0].get() == item.name != manager.pickers[1].get()
+            manager.close()
+            print("PASS local model selection and comparison", flush=True)
+
+            chat, turn = app.history.start(None, [], "Unavailable", "First question")
+            turn.update(answer="Saved answer", state="complete")
+            app.history.save(turn)
+            app.refresh_sidebar()
+            root.update()
+            assert app.resume.winfo_ismapped() and not app.recent_list.winfo_children()
+            app.resume.invoke()
+            root.update()
+            assert app.current["id"] == chat["id"] and app.model.name == app.library.default
+            assert not app.shelf.winfo_ismapped() and "Saved answer" in app.log.get("1.0", "end")
+            app.clear()
+            root.update()
+            assert app.shelf.winfo_ismapped() and app.model == item
+            assert app.input.get("1.0", "end-1c") == "Compare this draft"
+            if errors:
+                raise errors[0]
+            print("PASS resume, local fallback and draft restoration", flush=True)
+            if len(sys.argv) == 3 and sys.argv[1] == "--test":
+                # Optional end-to-end release check, with the provided local weights.
+                spec = inspect_local(sys.argv[2], lambda _msg: None, threading.Event())
+                llm = load_model(spec)
+                try:
+                    tokens = encode_chat(llm, spec, [], "Count from one to five.")
+                    record = {"usage": {}}
+                    app.engine.infer(llm, tokens, record, spec._replace(reply=8), output=queue.Queue())
+                    assert record["usage"]["output_tokens"] > 0
+                    assert verify(record) == "pass"
+                finally:
+                    llm.close()
+                print("PASS packaged local generation", flush=True)
+        except Exception:
+            # A failing automated check must not wait for a windowed error dialog.
+            import traceback
+            traceback.print_exc()
+            raise SystemExit(1)
         finally:
             app.close()
     else:

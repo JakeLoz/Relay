@@ -1,5 +1,9 @@
-"""Offline checks. No model files, Windows credentials or existing chats required."""
+"""Offline checks. No model weights or existing chats required."""
 
+import csv
+import json
+from pathlib import Path
+import tempfile
 import unittest
 
 import relay
@@ -61,28 +65,47 @@ class LibraryTests(unittest.TestCase):
             with self.subTest(start=start, end=end), self.assertRaises(ValueError):
                 relay.journal_dates(start, end)
 
+    def test_only_local_models_are_available_after_upgrade(self):
+        db = self.history.db
+        self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='api_models'").fetchone())
+        db.execute("CREATE TABLE api_models(provider TEXT, model TEXT)")
+        db.execute("INSERT INTO api_models VALUES('Old', 'remote')")
+        db.execute("INSERT INTO preferences VALUES('default_model','Old · remote')")
+        self.library.reload()
+        self.assertEqual(self.library.default, relay.NO_MODEL.name)
+        item = self.library.add(sample_model())
+        self.assertEqual(list(self.library.models), [item.name])
+        self.assertEqual(self.library.default, item.name)
 
-class ProviderTests(unittest.TestCase):
-    def setUp(self):
-        self.model = relay.cloud_config("OpenAI", "example-model", 4096, 512, [None] * 3)
-
-    def test_excluding_history_omits_summary_and_recent_turns(self):
-        prior = [("first", "one"), ("second", "two")]
-        memory = {"covered": 1, "text": "old summary"}
-        _, messages, _, info, _ = relay.cloud_input(
-            self.model, prior, "current", memory, include=False
-        )
-        self.assertEqual(messages, [{"role": "user", "content": "current"}])
-        self.assertEqual(info, dict(prior_used=0, prior_omitted=2, summarized_turns=0))
-
-    def test_missing_price_does_not_report_free_usage(self):
-        usage = relay.cloud_usage(self.model, {"input_tokens": 20, "output_tokens": 5})
-        self.assertIsNone(usage["api_cost_usd"])
-        self.assertEqual(usage["total_tokens"], 25)
-
-    def test_rejects_key_like_model_id(self):
-        with self.assertRaises(ValueError):
-            relay.cloud_config("OpenAI", "sk-example", 4096, 512, [None] * 3)
+    def test_resume_legacy_chat_locally_and_export(self):
+        chat, turn = self.history.start(None, [], "Old · remote", "Question")
+        turn["details"]["run"] = dict(model="Old · remote", provider="Old", model_id="remote")
+        turn.update(answer="Old answer", state="complete",
+                    usage=dict(prompt_tokens=5, output_tokens=2, total_tokens=7,
+                               compute_ms=None, api_cost_usd=0.02, cost_basis="estimated"))
+        self.history.save(turn)
+        local = self.library.add(sample_model())
+        chat, reply = self.history.start(chat, [turn], local.name, "Next", config=local)
+        self.assertEqual(reply["details"]["run"], local.snapshot())
+        saved = self.history.load(chat["id"])
+        self.assertEqual(relay.conversation(saved)[0], [("Question", "Old answer")])
+        self.assertEqual(relay.verify(saved[0]), "legacy")
+        self.assertEqual(relay.totals(saved)["total_tokens"], 7)
+        self.assertEqual(set(relay.usage_model(relay.history_calls(self.history.db))), {"Old · remote", local.name})
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "audit.csv"
+            relay.export_audit(path, chat, saved)
+            with path.open(encoding="utf-8-sig", newline="") as f:
+                reader = csv.DictReader(f)
+                self.assertEqual(reader.fieldnames[-1], "model_sha256")
+                self.assertEqual([r["check"] for r in reader], ["legacy", "unmeasured"])
+            path = Path(folder) / "audit.json"
+            relay.export_audit(path, chat, saved, detailed=True)
+            report = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(report["schema"], 5)
+            self.assertNotIn("api_cost_usd", report["turns"][0])
+            self.assertNotIn("provider", report["turns"][0])
+            self.assertEqual(report["turns"][1]["model_sha256"], local.sha256)
 
 
 class AuditTests(unittest.TestCase):
