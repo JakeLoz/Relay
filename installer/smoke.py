@@ -45,7 +45,10 @@ def check_bundle(exe, model=None):
         print("PASS packaged text and PDF workers", flush=True)
         args = [model.resolve(strict=True)] if model else []
         output = run("--test", *args, timeout=240 if args else 90)
-        if b"PASS resume" not in output or (model and b"PASS packaged local generation" not in output):
+        checks = [b"PASS resume", b"PASS opt-in update manager"]
+        if model:
+            checks.append(b"PASS packaged local generation")
+        if not all(marker in output for marker in checks):
             raise RuntimeError("The packaged Relay test did not finish")
         if (work / "Relay" / "history.sqlite3").exists():
             raise RuntimeError("UI test accessed a persistent chat database")

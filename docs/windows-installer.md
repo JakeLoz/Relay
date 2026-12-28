@@ -22,9 +22,20 @@ The checksum detects a mismatch with the release asset. It cannot authenticate t
 - **At completion**, setup creates a Start menu entry, the selected shortcuts and an uninstall entry for the current Windows user. Use the final checkboxes to launch Relay or read the detailed log. Setup logs are written to the Windows temporary folder. If setup fails, look for the latest `Setup Log*` file in `%TEMP%`. Check for private paths before sharing a log.
 - **On first launch**, choose a trusted GGUF file or open **Download**, select a repository, choose **List files** and review the size and license before downloading. Choose **Use in chat** to select a model and **Set default** to keep it selected for future chats.
 
-## Updates and removal
+## Update Relay
 
-Open **Appearance** to see the installed version. **Check for updates on GitHub** opens the release list in your browser. Compare the versions and download a newer installer if you want it. Close Relay before running the new setup. There is no automatic update check or background download.
+1. Select **Updates** or press **Ctrl+U**. **Check now** looks up the latest stable release of [JakeLoz/Relay](https://github.com/JakeLoz/Relay/releases). The manager shows your version, the result and the time of the last successful check in this session. Before the first public release, you may see **No public release found**.
+2. Read the release notes and check the download size. Choose **Later** to keep working or **Download** to request the checksum and installer. The manager shows the current stage, percentage and MiB transferred. **Cancel** stops the request and discards the partial file once any network read finishes.
+3. After the download, Relay compares the file size and SHA-256 with the release data and checksum. A mismatch blocks installation. Review the digest in the manager. Choosing **Later** keeps the verified download available until you close Relay.
+4. Finish any active reply and save or copy drafts in other chats. Choose **Open setup**. Relay asks for confirmation and rechecks the file before opening the interactive Windows installer. If the file changed or setup fails to open, Relay stays open. A successful handoff closes Relay. The installer shows file activity and offers a log. Leave **Launch Relay** selected to reopen the app at the end.
+
+**Automatically check GitHub when Relay starts** is off by default. Enabling it saves your choice in the local settings database. It checks once per app launch. The sidebar reports progress or an available update without opening a dialog. Turn the checkbox off to stop future startup checks. No scheduled task or separate updater service runs.
+
+Checks send an HTTPS request to GitHub for public release information. The version comparison is local. GitHub receives ordinary request information such as your IP address. Chats, models, credentials and settings are excluded. GitHub release files may be served by GitHub's download hosts. Setup runs from a fresh Windows temporary folder, where a launched installer may remain until temporary files are cleared.
+
+If you run Relay from source, opening setup installs the Windows edition separately and leaves the checkout unchanged. Use **Releases** to open GitHub in your browser for manual downloads.
+
+## Remove Relay
 
 Use **Settings → Apps → Installed apps → Relay → Uninstall** to remove the program and its shortcuts. Setup keeps downloaded models and chat history under `%LOCALAPPDATA%\Relay`. Imported files stay in their original locations. The shared Visual C++ runtime stays installed. To back up chats, close Relay and copy `history.sqlite3` from the data folder to a private location. Keep the data folder separate from the program folder.
 
@@ -44,4 +55,4 @@ Omit `--test-model` to run without weights. The build runs unit tests, bundles R
 
 1. Set `APP_VERSION` in `relay.py` to a new three-part version and run the full build with a model. Review the changes and the dependency versions.
 2. Test an install and an upgrade on a Windows test account. Check the file list, setup log, Start menu shortcut, model selection, a reply and uninstall. Check the missing-prerequisite case on a clean system. To retest an installed copy without opening the personal database, run `.\.venv\Scripts\python.exe installer\smoke.py "$env:LOCALAPPDATA\Programs\Relay\Relay.exe" --test-model "D:\Models\example.gguf"`.
-3. Create a GitHub release for the matching source revision and version tag. Attach only the versioned installer in `dist` and its matching `.exe.sha256` file. If signing the installer, regenerate the checksum after signing. Keep build directories, logs, databases and weights private.
+3. Create the latest stable GitHub release for the matching source commit. Use a three-part tag such as `v0.1.0`. Attach `Relay-Setup-0.1.0-x64.exe` and `Relay-Setup-0.1.0-x64.exe.sha256` from `dist`, substituting the new version in both names. Keep the generated filenames intact. Drafts and prereleases are excluded from in-app checks. If signing the installer, regenerate the checksum after signing. Keep build directories, logs, databases and weights private.

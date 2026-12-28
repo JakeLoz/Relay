@@ -19,6 +19,12 @@ Relay targets Windows 10 and 11 x64 with a Vulkan-capable GPU and driver. The in
 
 The first build is unsigned. Verify the download against its published SHA-256 checksum. See the [installer guide](docs/windows-installer.md) for verification, updates, uninstall behavior and build instructions.
 
+### Update Relay
+
+Open **Updates** in the sidebar or press **Ctrl+U** and choose **Check now**. Automatic checks are off by default. You can opt into a single check each time Relay starts.
+
+When a newer stable version is available, review the notes and installer size. Choose **Download** to see progress and the SHA-256 result. **Open setup** asks you to confirm before Relay closes. The regular Windows setup wizard shows the installation steps and offers a detailed log.
+
 ## Run from source
 
 These instructions use 64-bit Python 3.11 for Windows with Tcl/Tk and pip. Open PowerShell in the folder containing `relay.py`. Check that `python --version` points to Python 3.11.
@@ -79,7 +85,7 @@ Open **Compare** (**Ctrl+K**) to bring your current draft into the comparison wi
 | Feature | Where the data goes |
 | --- | --- |
 | Local chat | The model runs on your PC. Relay stores history, settings, extracted attachment text and token IDs in `%LOCALAPPDATA%\Relay\history.sqlite3`. This database has no app-level encryption. |
-| Installation and updates | Setup can fetch a missing Visual C++ runtime from Microsoft with your permission. **Appearance → Check for updates on GitHub** opens the releases page in your browser. |
+| Installation and updates | Setup asks before fetching a missing Visual C++ runtime from Microsoft. Update checks read the public GitHub release metadata. Relay downloads the checksum and installer only when you request them. No chat or model data is included. |
 | Downloads | Listing and downloading models contacts Hugging Face and its file hosts. Downloaded models go in `%LOCALAPPDATA%\Relay\models`. |
 | Exports | You choose the destination. Treat journal excerpts, token IDs and logs as private. Keep them outside the source folder. |
 
@@ -94,7 +100,7 @@ Run these commands from the project folder after setup. Both checks work offline
 .\.venv\Scripts\python.exe -I -B relay.py --test
 ```
 
-The first command checks the model library, history, journal, upgrades and token accounting. The second checks the Windows interface at four window sizes, model selection, comparison setup, chat recovery and draft restoration using an in-memory database.
+The first command checks the model library, history, journal, upgrades, token accounting and update verification. The second checks the Windows interface at four window sizes, model selection, comparison setup, chat recovery and draft restoration using an in-memory database.
 
 ## License
 

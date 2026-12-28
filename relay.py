@@ -24,7 +24,12 @@ from markdown_it.tree import SyntaxTreeNode
 
 APP_NAME = "Relay"
 APP_VERSION = "0.1.0"
-RELEASES_URL = "https://github.com/JakeLoz/Relay/releases"
+# Source launches use python -I. Keep the system import path isolated and add
+# only Relay's own directory for the bundled updater module.
+if not getattr(sys, "frozen", False) and str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.append(str(Path(__file__).resolve().parent))
+import relay_updates as updates
+
 SYSTEM = "You are a helpful general-purpose assistant. Be accurate, clear and direct. You have no browsing, files, or other tools."
 PERSONAS = {
     "General": "",
@@ -189,6 +194,15 @@ class History:
         defaults = dict(family=fonts[0], size=DEFAULT_SIZE, spacing="Standard", theme="Standard")
         return {key: saved[key] if saved.get(key) in options else defaults[key]
                 for key, options in choices.items()}
+
+    def check_updates_on_start(self):
+        row = self.db.execute("SELECT value FROM preferences WHERE key='auto_updates'").fetchone()
+        return bool(row and row[0] == "1")
+
+    def set_update_checks(self, enabled):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO preferences VALUES('auto_updates',?)",
+                            ("1" if enabled else "0",))
 
     def save_appearance(self, settings):
         with self.db:
@@ -2773,6 +2787,290 @@ def usage_window(app):
     return win,calls,rows
 
 
+class UpdateManager:
+    """One manual or opt-in check at a time. All Tk / SQLite work stays on the UI thread."""
+    def __init__(self, app):
+        self.app = app
+        self.win = self.release = self.path = self.job = None
+        self.events = queue.Queue()
+        self.cancel = threading.Event()
+        self.exiting = threading.Event()
+        self.auto = tk.BooleanVar(app.root, value=app.history.check_updates_on_start())
+        self.headline = "Check for a newer version"
+        self.detail = "Manual checks contact GitHub for the latest stable release."
+        self.fraction = 0
+        self.checked = ""
+        self.failed = False
+        self.timer = None
+        self.paint_badge()
+        if self.auto.get():
+            self.timer = app.root.after(1500, self.startup)
+
+    def startup(self):
+        self.timer = None
+        if self.auto.get() and not self.job and not self.checked:
+            self.check()
+
+    def set_auto(self):
+        try:
+            self.app.history.set_update_checks(self.auto.get())
+        except sqlite3.Error as exc:
+            self.auto.set(not self.auto.get())
+            messagebox.showerror("Could not save update preference", str(exc), parent=self.win)
+
+    def show(self, parent=None):
+        if self.win:
+            self.win.lift()
+            return
+        app = self.app
+        self.parent = parent
+        win = self.win = app.dialog("Relay updates", 670)
+        win.geometry(f"{min(670, win.winfo_screenwidth()-50)}x{min(558, win.winfo_screenheight()-85)}")
+        win.minsize(565, 445)
+        if parent:
+            win.transient(parent)
+        win.protocol("WM_DELETE_WINDOW", self.hide)
+        win.bind("<Escape>", lambda e:self.hide())
+        bg = win["bg"]
+        head = tk.Frame(win, bg=bg)
+        head.pack(fill="x", padx=22, pady=(18,4))
+        tk.Label(head, text="Relay updates", font=(BOLD,16), bg=bg, fg=INK).pack(side="left")
+        tk.Label(head, text=f"Current version   {APP_VERSION}", font=(UI,10), bg=bg, fg=QUIET).pack(side="right")
+        tk.Label(win, text="GitHub   /   JakeLoz / Relay     ·     Stable     ·     Windows x64",
+                 bg=bg, fg=QUIET, font=(UI,10)).pack(anchor="w", padx=22)
+        bar = tk.Frame(win, bg=bg)
+        bar.pack(side="bottom", fill="x", padx=22, pady=(8,18))
+        self.action = app.button(bar, "Check now", self.primary, True)
+        self.action.pack(side="right")
+        self.later = app.button(bar, "Close", self.hide)
+        self.later.pack(side="right", padx=8)
+        self.recheck = tool(bar, "Check again", self.check, fg=ACCENT)
+        tool(bar, "Releases ↗", self.open_releases, fg=ACCENT).pack(side="left")
+        tk.Label(win, text="Only checks release information. Downloads and setup need your approval.",
+                 font=(UI,10), bg=bg, fg=QUIET, anchor="w", wraplength=510, justify="left").pack(
+                     side="bottom", anchor="w", padx=44)
+        tk.Checkbutton(win, text="Automatically check GitHub when Relay starts", variable=self.auto,
+                       command=self.set_auto, fg=INK, bg=bg, selectcolor="#4a464e", activebackground=bg,
+                       activeforeground=INK, font=(BOLD,10)).pack(side="bottom", anchor="w", padx=19, pady=(8,0))
+        self.title = tk.Label(win, bg=bg, font=(BOLD,13), anchor="w")
+        self.title.pack(fill="x", padx=22, pady=(14,0))
+        self.description = tk.Label(win, bg=bg, fg=INK, font=(UI,10), anchor="w", justify="left", wraplength=510)
+        self.description.pack(fill="x", padx=22, pady=(3,9))
+        style = ttk.Style(win)
+        style.configure("Updates.Horizontal.TProgressbar", background=ACCENT, lightcolor=ACCENT,
+                        darkcolor=ACCENT, troughcolor="#46434b", bordercolor="#46434b", thickness=6)
+        self.meter = ttk.Progressbar(win, style="Updates.Horizontal.TProgressbar", maximum=1)
+        self.meter.pack(fill="x", padx=24, pady=(0,10))
+        self.caption = tk.Label(win, bg=bg, fg=QUIET, anchor="w", font=(UI,10))
+        self.caption.pack(fill="x", padx=22, pady=(0,5))
+        self.notes = ScrolledText(win, bg="#363539", fg=INK, font=(UI,11), padx=12, pady=9,
+                                  bd=0, wrap="word", height=2, width=1, state="disabled")
+        self.notes.pack(fill="both", expand=True, padx=22)
+        self.draw()
+
+    def hide(self):
+        if self.job:
+            self.stop()
+            return
+        self.win.destroy()
+        self.win = None
+        if self.parent and self.parent.winfo_exists():
+            self.parent.grab_set()
+
+    def open_releases(self):
+        try:
+            os.startfile(updates.RELEASES)
+        except OSError:
+            messagebox.showinfo("Relay releases", updates.RELEASES, parent=self.win)
+
+    def paint_badge(self):
+        label = "Updates"
+        if self.job:
+            label = {"check": "Checking…", "download": "Downloading…", "verify": "Verifying…"}[self.job]
+        elif self.failed:
+            label = "Check failed" if not self.release else "Update issue"
+        elif self.path:
+            label = "Update ready"
+        elif self.release and self.release.size:
+            label = "Update available"
+        notice = label != "Updates"
+        caption = ("•" if notice else "") if self.app.compact else "  " + label
+        self.app.update_button.configure(text=caption,
+                                         fg="#ffbcaa" if self.failed else ACCENT if notice else "#e4dfe6")
+
+    def draw(self):
+        self.paint_badge()
+        if not self.win:
+            return
+        offer = self.release and self.release.size
+        self.title.configure(text=self.headline, fg="#ffbcaa" if self.failed else "#a9dbc1" if self.path else ACCENT)
+        self.description.configure(text=self.detail)
+        self.meter.stop()
+        self.meter.configure(mode="determinate", value=self.fraction)
+        if self.job in ("check", "verify"):
+            self.meter.configure(mode="indeterminate", maximum=100)
+            self.meter.start(25)
+        else:
+            self.meter.configure(maximum=1)
+        self.caption.configure(text=("Release notes" if self.release else "How updates work") + self.checked)
+        notes = ("Relay checks for a published Windows release. You can review the notes and size before downloading.\n\n"
+                 "Relay checks the SHA-256 checksum and asks before closing. Windows Setup shows the files being "
+                 "installed and offers a detailed log. Your chats and models stay in place.")
+        if self.release:
+            notes = self.release.notes
+            if offer:
+                notes = f"{self.release.filename}    ·    {self.release.size / 2**20:.1f} MiB\n\n" + notes
+            if self.path:
+                notes = f"SHA-256 verified\n{self.release.digest}\n\n{notes}"
+        self.notes.configure(state="normal")
+        self.notes.delete("1.0", "end")
+        self.notes.insert("1.0", notes)
+        self.notes.configure(state="disabled")
+        self.notes.yview_moveto(0)
+        self.recheck.pack_forget()
+        if self.job:
+            label = "Cancel"
+        elif self.path:
+            label = "Open setup"
+        elif offer:
+            label = "Download"
+            self.recheck.pack(side="left")
+        else:
+            label = "Check again" if self.checked else "Check now"
+        self.action.configure(text=label, state="normal")
+        self.later.configure(state="disabled" if self.job else "normal", text="Later" if offer else "Close")
+
+    def primary(self):
+        if self.job:
+            self.stop()
+        elif self.path:
+            if self.app.busy or self.app.manager or self.app.unsaved or self.app.reading or self.app.closing:
+                self.detail = "Finish the current task and save any unsaved reply before updating."
+                self.draw()
+                return
+            warning = "Unsent drafts or attachments will be lost if you continue.\n\n" if self.app.has_drafts() else ""
+            version = self.release.version
+            info = ("This installs the Windows app separately. Your source files will not change.\n\n"
+                    if not getattr(sys, "frozen", False) else "")
+            if messagebox.askyesno("Open Relay Setup?",
+                    f"{warning}{info}Recheck Relay {version}, open Windows Setup and close Relay?\n\n"
+                    "The checksum matches the release. This does not verify the publisher. "
+                    "Windows may show an unknown publisher. Review the wizard before selecting Install.",
+                    parent=self.win, default="no"):
+                self.start("verify", "Checking the installer again…", "Windows Setup opens only if SHA-256 still matches.")
+        elif self.release and self.release.size:
+            self.start("download", f"Downloading Relay {self.release.version}", "Requesting the checksum from GitHub…")
+        else:
+            self.check()
+
+    def check(self):
+        if not self.job and not self.path:
+            if self.timer:
+                self.app.root.after_cancel(self.timer)
+                self.timer = None
+            self.release = None
+            self.checked = ""
+            self.start("check", "Checking GitHub…", "Looking for a stable release at JakeLoz/Relay.")
+
+    def stop(self):
+        self.cancel.set()
+        if self.win:
+            self.action.configure(text="Cancelling…", state="disabled")
+            self.description.configure(text="Waiting for the current network request to finish…")
+
+    def start(self, job, headline, detail):
+        self.job, self.headline, self.detail = job, headline, detail
+        self.cancel.clear()
+        self.failed = False
+        self.fraction = 0
+        self.draw()
+        # A download finishes cancellation and removes its partial file before process exit.
+        threading.Thread(target=self.work, name="Relay update", daemon=job != "download").start()
+
+    def work(self):
+        def progress(text, value):
+            self.events.put(("progress", (text, value)))
+        try:
+            if self.job == "check":
+                result = updates.check(APP_VERSION)
+            elif self.job == "download":
+                result = updates.download(self.release, self.cancel, progress)
+            else:
+                result = updates.verify(self.path, self.release, self.cancel)
+        except updates.UpdateError as exc:
+            self.events.put(("error", str(exc)))
+        except Exception:
+            self.events.put(("error", "Check your connection and available disk space, then try again."))
+        else:
+            self.events.put(("done", result))
+            if self.exiting.is_set() and self.job == "download":
+                updates.discard(result[1])
+
+    def poll(self):
+        while not self.events.empty():
+            event, data = self.events.get_nowait()
+            if event == "progress":
+                self.detail, self.fraction = data
+                if self.win and not self.cancel.is_set():
+                    self.description.configure(text=self.detail)
+                    self.meter.configure(value=self.fraction)
+                continue
+            job, self.job = self.job, None
+            if self.cancel.is_set():
+                if event == "done" and job == "download":
+                    updates.discard(data[1])
+                self.headline, self.detail = "Cancelled", "Nothing was installed."
+                self.fraction = 0
+            elif event == "error":
+                self.failed = True
+                self.headline, self.detail = "Update check failed" if job == "check" else "Update stopped", data
+                self.fraction = 0
+                if self.path:
+                    updates.discard(self.path)
+                    self.path = None
+            elif job == "check":
+                self.checked = time.strftime("     ·     Last checked %b %d, %H:%M")
+                self.release = data
+                self.fraction = 1
+                if not data:
+                    self.headline, self.detail = "No public release found", "GitHub has no stable release available yet."
+                elif not data.size:
+                    self.headline, self.detail = "Relay is up to date", f"Latest stable release on GitHub: {data.version}."
+                else:
+                    self.headline = f"Relay {data.version} is available"
+                    self.detail = f"{APP_VERSION}  →  {data.version}     ·     {data.size / 2**20:.1f} MiB from GitHub"
+            elif job == "download":
+                self.release, self.path = data
+                self.fraction = 1
+                self.headline = f"Relay {self.release.version} is ready"
+                self.detail = "SHA-256 matches. Review the notes below, then choose when to open setup."
+            else:
+                try:
+                    updates.open_setup(self.path)
+                except OSError:
+                    self.failed = True
+                    self.headline = "Setup did not open"
+                    self.detail = "Relay is still running. You can retry or open GitHub Releases."
+                else:
+                    self.path = None  # Keep the setup file in Windows Temp while it runs.
+                    self.app.close()
+                    return True
+            self.draw()
+        return False
+
+    def shutdown(self):
+        self.exiting.set()
+        if self.timer:
+            self.app.root.after_cancel(self.timer)
+        self.cancel.set()
+        if self.path:
+            updates.discard(self.path)
+        while not self.events.empty():
+            event, data = self.events.get_nowait()
+            if event == "done" and self.job == "download":
+                updates.discard(data[1])
+
+
 class Chat:
     def __init__(self, root, db_path=DB_PATH):
         self.root = root
@@ -2841,7 +3139,8 @@ class Chat:
         for key,func in (("n",self.new.invoke),("h",self.browse.invoke),("j",self.journal_button.invoke),
                          ("r",self.resume_latest),
                          ("b",self.toggle_sidebar),("m",self.models_button.invoke),
-                         ("k",self.compare_button.invoke),("comma",self.show_appearance)):
+                         ("k",self.compare_button.invoke),("u",self.update_button.invoke),
+                         ("comma",self.show_appearance)):
             root.bind("<Control-"+key+">",lambda e,cmd=func:(cmd(),"break")[1])
         root.bind("<Escape>",lambda e:(self.hide_overlay(),self.input.focus_set()))
         self.input.bind("<Return>",self.enter)
@@ -2853,6 +3152,7 @@ class Chat:
         # Start privately on the model list. Resume the last conversation on demand.
         self.open_chat(None)
         self.engine = Engine()
+        self.updates = UpdateManager(self)
         self.poll_id = root.after(30, self.poll)
 
     def make_sidebar(self):
@@ -2885,6 +3185,7 @@ class Chat:
         self.journal_button=nav("Journal","book",self.show_journal,"Ctrl+J")
         tk.Frame(side,height=11,bg=RAIL).pack(side="bottom")
         self.appearance_button=nav("Appearance","appearance",self.show_appearance,"Ctrl+,",True)
+        self.update_button=nav("Updates","latest",lambda:self.updates.show(),"Ctrl+U",True)
         tk.Frame(side,height=1,bg=RULE).pack(side="bottom",fill="x",padx=17,pady=11)
         self.recents=tk.Frame(side,bg=RAIL)
         tk.Frame(self.recents,height=1,bg=RULE).pack(fill="x",padx=17,pady=(14,11))
@@ -3169,6 +3470,8 @@ class Chat:
                 self.recents.pack_forget()
             else:
                 self.recents.pack(fill="both",expand=True)
+            if hasattr(self, "updates"):
+                self.updates.paint_badge()
             self.render_recents()
         available=width-(0 if overlay else side_width+1)
         margin=max(12 if available<680 else 28,(available-920)//2)
@@ -3314,13 +3617,7 @@ class Chat:
         self.button(bar, "Defaults", reset).pack(side="left")
         self.button(bar, "Apply", apply, True).pack(side="right")
         self.button(bar, "Cancel", win.destroy).pack(side="right", padx=8)
-        def releases():
-            try:
-                os.startfile(RELEASES_URL)
-            except OSError:
-                messagebox.showinfo("Relay releases", RELEASES_URL, parent=win)
-
-        tool(win, f"Relay {APP_VERSION}   ·   Check for updates on GitHub ↗", releases,
+        tool(win, f"Relay {APP_VERSION}   ·   Updates    Ctrl+U", lambda:self.updates.show(win),
              fg=ACCENT, padx=0).pack(side="bottom", anchor="w", padx=18)
         tk.Label(win, text="All chats     ·     Ctrl + and Ctrl − to zoom     ·     Ctrl 0 to reset size",
                  font=("Segoe UI",10), bg="#2b2a2e", fg="#b7b1bb").pack(side="bottom",anchor="w",padx=18)
@@ -3896,6 +4193,12 @@ class Chat:
             parts.append("Document excerpts used")
         self.append("\n" + "   ·   ".join(parts), "stats")
 
+    def has_drafts(self):
+        active = self.current and self.current["id"]
+        return bool(self.input.get("1.0", "end-1c").strip() or self.files or self.blank_draft or
+                    any(text.strip() for key, text in self.drafts.items() if key != active) or
+                    any(files for key, files in self.file_drafts.items() if key != active))
+
     def remember_draft(self):
         if self.current:
             self.drafts[self.current["id"]] = self.input.get("1.0", "end-1c")
@@ -4068,6 +4371,8 @@ class Chat:
 
     def poll(self):
         self.poll_id = None
+        if self.updates.poll():
+            return
         self.dashboard.update()
         if self.reading and not self.imports.empty():
             self.finish_import()
@@ -4148,6 +4453,7 @@ class Chat:
         if self.unsaved and not messagebox.askyesno("Unsaved reply", "Close and lose the unsaved reply?",
                                                     parent=self.root, default="no"):
             return
+        self.updates.shutdown()
         if self.poll_id is not None:
             self.root.after_cancel(self.poll_id)
         if self.preview_id is not None:
@@ -4655,6 +4961,17 @@ if __name__ == "__main__":
             if errors:
                 raise errors[0]
             print("PASS resume, local fallback and draft restoration", flush=True)
+            # Opening the manager never checks for updates without user action.
+            app.updates.show()
+            app.updates.win.attributes("-alpha", 0)
+            root.update()
+            assert not app.updates.auto.get() and not app.updates.job
+            assert app.has_drafts() and app.updates.action["text"] == "Check now"
+            assert app.update_button.winfo_ismapped()
+            app.updates.hide()
+            if errors:
+                raise errors[0]
+            print("PASS opt-in update manager", flush=True)
             if len(sys.argv) == 3 and sys.argv[1] == "--test":
                 # Optional end-to-end release check, with the provided local weights.
                 spec = inspect_local(sys.argv[2], lambda _msg: None, threading.Event())
