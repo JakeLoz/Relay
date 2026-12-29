@@ -148,6 +148,9 @@ class History:
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             PRAGMA foreign_keys = ON;
+            -- Overwrite deleted text, and keep SQLite's scratch copies out of the temp folder.
+            PRAGMA secure_delete = ON;
+            PRAGMA temp_store = MEMORY;
             CREATE TABLE IF NOT EXISTS chats (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
                 model TEXT NOT NULL, updated TEXT NOT NULL
@@ -171,6 +174,18 @@ class History:
             );
             CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         """)
+        self.erase_old_deletions()
+
+    def erase_old_deletions(self):
+        """Rebuild the file once. Relay 0.1.0 left the text of deleted chats in unused space."""
+        if self.db.execute("SELECT 1 FROM preferences WHERE key='old_deletions_erased'").fetchone():
+            return
+        try:
+            self.db.execute("VACUUM")
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO preferences VALUES('old_deletions_erased','1')")
+        except (sqlite3.Error, MemoryError):
+            pass  # Another window or a full disk can block the rebuild. Try again at the next launch.
 
     def recent(self, query=""):
         return [dict(r) for r in self.db.execute("""
@@ -578,6 +593,38 @@ class ModelLibrary:
         self.reload()
 
 
+# Turn markers that some model files store as ordinary text. The vocabulary supplies the rest.
+TEXT_MARKERS = ("<|", "<\uff5c", "<start_of_turn>", "<end_of_turn>",
+                "[INST]", "[/INST]", "<<SYS>>", "<</SYS>>")
+
+
+def turn_markers(model):
+    """List every string this model can read as the start or end of a turn."""
+    markers = getattr(model, "relay_markers", None)
+    if markers is None:
+        import llama_cpp as api
+        special = api.LLAMA_TOKEN_ATTR_UNKNOWN | api.LLAMA_TOKEN_ATTR_CONTROL
+        markers = set(TEXT_MARKERS)
+        for token in range(api.llama_vocab_n_tokens(model.vocab)):
+            if api.llama_vocab_get_attr(model.vocab, token) & special:
+                text = (api.llama_vocab_get_text(model.vocab, token) or b"").decode("utf-8", "replace")
+                if len(text) > 1:
+                    markers.add(text)
+        model.relay_markers = markers
+    return markers
+
+
+def split_markers(text, markers):
+    """Put a space inside each marker, so a message or document cannot pose as another turn."""
+    sizes = sorted({len(m) for m in markers})
+    starts = "[" + re.escape("".join(sorted({m[0] for m in markers}))) + "]"
+    def check(match):
+        i = match.start()
+        found = any(text[i:i+n] in markers for n in sizes)
+        return match.group() + " " if found else match.group()
+    return re.sub(starts, check, text)
+
+
 def format_native(model, messages, system):
     import llama_cpp as api
     template = api.llama_model_chat_template(model.model, None)
@@ -585,9 +632,10 @@ def format_native(model, messages, system):
         raise ValueError("No embedded chat template. Choose a single-file instruct GGUF.")
     history = [("system",system), *messages]
     items = (api.llama_chat_message * len(history))()
+    markers = turn_markers(model)
     for i,(role,text) in enumerate(history):
         items[i].role = role.encode()
-        items[i].content = text.replace("<|","< |").replace("\0"," ").encode()
+        items[i].content = split_markers(text.replace("\0"," "), markers).encode()
     size = 4096
     for _ in range(2):
         buf = ct.create_string_buffer(size)
@@ -2313,8 +2361,7 @@ def journal_pack(llm, key, question, memory):
     def render(items):
         blocks=[]
         for row,source in sorted(items,key=lambda item:(item[0]["sent"],item[0]["id"])):
-            snippet = journal_slice(row,source).replace("<|","< |").replace("<end_of_turn>","<end of turn>")
-            blocks.append(f'[J{row["id"]}] {row["stamp"]}\n'+snippet)
+            blocks.append(f'[J{row["id"]}] {row["stamp"]}\n'+journal_slice(row,source))
         return "Journal excerpts (local time)\n\n"+"\n\n".join(blocks)+"\n\nEnd of excerpts.\nCurrent question: "+question
     def count(items):
         return len(encode_chat(llm,key,[],render(items),"",JOURNAL_PROMPT))

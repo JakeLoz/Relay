@@ -33,7 +33,7 @@ These instructions use 64-bit Python 3.11 for Windows with Tcl/Tk and pip. Open 
 
 ### Windows x64 with Vulkan
 
-With a Vulkan-capable GPU and driver, use the [upstream Windows wheel](https://github.com/abetlen/llama-cpp-python/releases/tag/v0.3.37-vulkan). Its SHA-256 digest is pinned in `requirements-vulkan.txt`.
+With a Vulkan-capable GPU and driver, use the [upstream Windows wheel](https://github.com/abetlen/llama-cpp-python/releases/tag/v0.3.37-vulkan). Its SHA-256 digest is pinned in `requirements-vulkan.txt`. The other packages are locked by version and hash in `requirements-base.txt`.
 
 ```powershell
 python -m venv .venv
@@ -86,7 +86,7 @@ Open **Compare** (**Ctrl+K**) to bring your current draft into the comparison wi
 
 | Feature | Where the data goes |
 | --- | --- |
-| Local chat | The model runs on your PC. Relay stores history, settings, extracted attachment text and token IDs in `%LOCALAPPDATA%\Relay\history.sqlite3`. This database has no app-level encryption. |
+| Local chat | The model runs on your PC. Relay stores history, settings, extracted attachment text and token IDs in `%LOCALAPPDATA%\Relay\history.sqlite3`. This database has no app-level encryption. Deleting a chat overwrites its text in the file. Exports, backups and copied branches keep theirs. |
 | Installation and updates | Setup asks before fetching a missing Visual C++ runtime from Microsoft. Update checks read the public GitHub release metadata. Relay downloads the checksum and installer only when you request them. No chat or model data is included. |
 | Downloads | Listing and downloading models contacts Hugging Face and its file hosts. Downloaded models go in `%LOCALAPPDATA%\Relay\models`. |
 | Exports | You choose the destination. Treat journal excerpts, token IDs and logs as private. Keep them outside the source folder. |

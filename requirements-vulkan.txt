@@ -1,3 +1,4 @@
 # Upstream Vulkan wheel for 64-bit Windows.
-llama-cpp-python @ https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.37-vulkan/llama_cpp_python-0.3.37-py3-none-win_amd64.whl#sha256=15f6cd625063dd7afe3f670b5797d338bdd9a0f763b0c91d836ff69ecafdae76
--r requirements.txt
+-r requirements-base.txt
+llama-cpp-python @ https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.37-vulkan/llama_cpp_python-0.3.37-py3-none-win_amd64.whl \
+    --hash=sha256:15f6cd625063dd7afe3f670b5797d338bdd9a0f763b0c91d836ff69ecafdae76

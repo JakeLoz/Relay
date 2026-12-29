@@ -1,3 +1,4 @@
-llama-cpp-python==0.3.37
-markdown-it-py==4.2.0
-pypdf==6.20.1
+# CPU or custom build. pip compiles llama.cpp from this source archive.
+-r requirements-base.txt
+llama-cpp-python==0.3.37 \
+    --hash=sha256:bf4108fc76e933ea4969b61b1e281a2d232dd3e43361d1fdca5e2e029d62f729
