@@ -657,7 +657,7 @@ class ModelLibrary:
 
 # Turn markers that some model files store as ordinary text. The vocabulary supplies the rest.
 IMAGE_MARK = "<__relay_image__>"
-TEXT_MARKERS = ("<|", "<\uff5c", "<start_of_turn>", "<end_of_turn>",
+TEXT_MARKERS = ("<|", "<\uff5c", "<start_of_turn>", "<end_of_turn>", "<turn|>", "<channel|>",
                 "[INST]", "[/INST]", "<<SYS>>", "<</SYS>>", IMAGE_MARK)
 
 
@@ -688,12 +688,24 @@ def split_markers(text, markers):
     return re.sub(starts, check, text)
 
 
+def format_gemma4(template, history):
+    """Write a plain Gemma 4 chat. The runtime does not recognize this template yet."""
+    source = "".join(f"<|turn>{'model' if role == 'assistant' else role}\n{text}<turn|>\n" for role, text in history)
+    source += "<|turn>model\n"
+    if b"<|channel>thought\\n<channel|>" in template:
+        # The larger versions expect an empty thought when thinking is off.
+        source += "<|channel>thought\n<channel|>"
+    return source.encode()
+
+
 def format_native(model, messages, system, sees=False):
     import llama_cpp as api
     template = api.llama_model_chat_template(model.model, None)
     if not template:
         raise ValueError("No embedded chat template. Choose a single-file instruct GGUF.")
     history = [("system",system), *messages]
+    gemma4 = b"<|turn>" in template and b"<turn|>" in template
+    turns = []
     items = (api.llama_chat_message * len(history))()
     markers = turn_markers(model)
     for i,(role,text,*seen) in enumerate(history):
@@ -701,9 +713,11 @@ def format_native(model, messages, system, sees=False):
         if pictures and not sees:
             # This model has no vision file. Tell it that something is missing.
             text = "\n".join(p.note for p in pictures) + "\n" + text
-        items[i].role = role.encode()
         content = split_markers(text.replace("\0"," "), markers)
-        items[i].content = (IMAGE_MARK*len(pictures)*sees + content).encode()
+        turns.append((role, IMAGE_MARK*len(pictures)*sees + (content.strip() if gemma4 else content)))
+        items[i].role, items[i].content = (part.encode() for part in turns[-1])
+    if gemma4:
+        return format_gemma4(template, turns)
     size = 4096
     for _ in range(2):
         buf = ct.create_string_buffer(size)
@@ -1113,7 +1127,8 @@ class Engine:
                 llm.forget()
             for chunk in llm(tokens, max_tokens=cfg.summary if summary else cfg.reply,
                              temperature=0.1 if summary else 0.45, top_p=0.9, stream=True,
-                             stop=["<|im_end|>", "<|endoftext|>", "<|im_start|>", "<|eot_id|>", "<end_of_turn>"]):
+                             stop=["<|im_end|>", "<|endoftext|>", "<|im_start|>", "<|eot_id|>", "<end_of_turn>",
+                                   "<turn|>", "<|turn>"]):
                 choice = chunk["choices"][0]
                 if choice["text"]:
                     if first is None:
