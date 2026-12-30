@@ -1,5 +1,6 @@
 """Images for Relay. Decode them in a worker, keep a clean copy and let a vision model read them."""
 import base64
+from contextlib import contextmanager
 import ctypes as ct
 import hashlib
 import math
@@ -18,8 +19,12 @@ PREVIEW = (320, 200)
 # One token covers at least 28 x 28 pixels in the models Relay has been checked against.
 CELL = 28
 TOKEN_LIMIT = 1024
-# Working memory for the vision file, plus room for the reply that follows it.
+# Room beside the vision file when it stays on the graphics card: its working memory and the reply that follows.
 GPU_ROOM = 512 * 1024**2
+# Room beside it when it only visits, while the chat's own memory is set aside.
+VISIT_ROOM = 256 * 1024**2
+# Images already read are kept in ordinary memory up to this size, so rebuilding a chat does not read them again.
+READINGS_KEPT = 256 * 1024**2
 
 
 class Picture(NamedTuple):
@@ -363,8 +368,12 @@ class Vision:
         mt = self.mt = _library(verbose)
         device, free = graphics_card()
         # A full card would spill into shared memory and slow the text model too.
-        self.gpu = bool(device and free >= Path(path).stat().st_size + GPU_ROOM) if gpu is None else gpu
-        self.prepared = {}
+        self.size = Path(path).stat().st_size
+        self.gpu = bool(device and free >= self.size + GPU_ROOM) if gpu is None else gpu
+        self.model, self.path, self.limit, self.verbose = model, path, limit, verbose
+        self.width = mt.llama_cpp.llama_model_n_embd_inp(model)
+        self.read_on = "GPU" if self.gpu else "CPU"
+        self.prepared, self.readings = {}, {}
         self.ctx = None
         while not self.ctx:
             params = mt.mtmd_context_params_default()
@@ -374,7 +383,7 @@ class Vision:
                 params.device = device
             self.ctx = mt.mtmd_init_from_file(str(path).encode(), model, params)
             if not self.ctx:
-                if not self.gpu:
+                if gpu or not self.gpu:
                     raise ValueError("The vision file does not match this model.")
                 self.gpu = False
 
@@ -385,21 +394,63 @@ class Vision:
             self.prepared[item.sha256] = _Prepared(self, item)
         return self.prepared[item.sha256].parts
 
+    def fits(self):
+        """Is there room on the graphics card for the vision file to visit? None means there is no card."""
+        device, free = graphics_card()
+        return free >= self.size + VISIT_ROOM if device else None
+
+    @contextmanager
+    def reader(self):
+        """Yield the quickest copy of the vision file: this one, or a short-lived one on the graphics card."""
+        visitor = None
+        if not self.gpu and self.fits():
+            try:
+                visitor = Vision(self.model, self.path, self.limit, gpu=True, verbose=self.verbose)
+            except ValueError:
+                pass
+        try:
+            yield visitor or self
+        finally:
+            if visitor:
+                visitor.close()
+
+    def unread(self, prompt, keep):
+        """Images in the prompt that neither the chat's memory nor `readings` holds."""
+        found, at = {}, 0
+        for part in prompt.parts:
+            at += part.positions
+            if part.chunk and at > keep and part.key not in self.readings:
+                found[part.key] = part
+        return list(found.values())
+
     def encode(self, part):
+        """Read one image. Returns the numbers that stand for it in the text model."""
         if self.mt.mtmd_encode_chunk(self.ctx, part.chunk):
             raise RuntimeError("The vision file could not read this image.")
-        return self.mt.mtmd_get_output_embd(self.ctx)
+        reading = (ct.c_float * (self.width * len(part.ids)))()
+        ct.memmove(reading, self.mt.mtmd_get_output_embd(self.ctx), ct.sizeof(reading))
+        return reading
 
-    def place(self, llama, part, values, position, batch):
-        """Give an encoded image to the text model. Returns the next free position."""
+    def keep(self, part, reading, prompt):
+        """Remember a reading. Drop the oldest ones that this prompt does not use."""
+        self.readings[part.key] = reading
+        used = {p.key for p in prompt.parts}
+        for key in [k for k in self.readings if k not in used]:
+            if sum(map(ct.sizeof, self.readings.values())) <= READINGS_KEPT:
+                break
+            del self.readings[key]
+
+    def place(self, llama, part, position, batch):
+        """Give an image that was read to the text model. Returns the next free position."""
         after = ct.c_int32()
-        if self.mt.mtmd_helper_decode_image_chunk(self.ctx, llama, part.chunk, values, position, 0, batch,
-                                                  ct.byref(after), self.mt.mtmd_helper_post_decode_callback(), None):
+        if self.mt.mtmd_helper_decode_image_chunk(self.ctx, llama, part.chunk, self.readings[part.key], position, 0,
+                                                  batch, ct.byref(after), self.mt.mtmd_helper_post_decode_callback(), None):
             raise RuntimeError("The model could not take this image. Start a new chat or raise Context in Models.")
         return after.value
 
     def close(self):
         self.prepared.clear()
+        self.readings.clear()
         if self.ctx:
             self.mt.mtmd_free(self.ctx)
             self.ctx = None

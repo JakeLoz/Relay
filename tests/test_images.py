@@ -302,6 +302,88 @@ class EngineTests(unittest.TestCase):
         self.assertEqual((stopped["ended"], stopped["error"], stopped["ids"]["prompt"]), ("stopped", "", []))
         self.assertEqual(relay.verify(self.ask("Look", (sample(shade=1),), chat=3)), "pass")
 
+    def crowded(self, room_when_lent=2**40):
+        """Pretend another program fills the graphics card until the chat's memory is set aside. All work stays on the CPU."""
+        import llama_cpp.mtmd_cpp as mt
+        from llama_cpp import _internals
+        self.engine.jobs.put((relay.NO_MODEL, 0, [], "", time.perf_counter(), {}))  # Unload, to start afresh.
+        while self.engine.output.get(timeout=60)[0] != "finish":
+            pass
+        seen = dict(open=0, opened=0, visits=[])
+        real_init, real_close, load = _internals.LlamaContext.__init__, _internals.LlamaContext.close, mt.mtmd_init_from_file
+        def init(ctx, **options):
+            if seen.get("broken"):
+                seen["broken"] = False
+                ctx.ctx, ctx._exit_stack = None, _internals.ExitStack()
+                raise ValueError("Failed to create llama_context")
+            real_init(ctx, **options)
+            seen["open"] += 1
+            seen["opened"] += 1
+        def close(ctx):
+            seen["open"] -= bool(getattr(ctx, "ctx", None))
+            real_close(ctx)
+        def load_on_cpu(path, model, params):
+            seen["visits"].append(params.use_gpu)
+            params.use_gpu, params.device = False, None
+            return load(path, model, params)
+        for patch in (mock.patch.object(_internals.LlamaContext, "__init__", init),
+                      mock.patch.object(_internals.LlamaContext, "close", close),
+                      mock.patch.object(mt, "mtmd_init_from_file", load_on_cpu),
+                      mock.patch.object(images, "graphics_card", lambda: (1, 0 if seen["open"] else room_when_lent))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return seen
+
+    def test_busy_graphics_card_borrows_the_chat_memory(self):
+        seen = self.crowded()
+        first = self.ask("Look", (sample(),), chat=11)
+        self.assertEqual((first["error"], first["usage"]["image_device"], relay.verify(first)), ("", "GPU", "pass"))
+        self.assertEqual((seen["visits"], seen["opened"], seen["open"]), ([False, True], 2, 1))
+        after = self.ask("More", turns=[first], chat=11)
+        self.assertGreater(after["usage"]["cached_prompt"], 4)
+        self.assertEqual((after["usage"]["image_ms"], seen["opened"]), (0, 2))
+        # A second image makes room again. The first one is placed from memory and not read twice.
+        both = self.ask("Now this", (sample(shade=90),), turns=[first, after], chat=11)
+        self.assertEqual((both["usage"]["image_tokens"], both["usage"]["cached_prompt"], relay.verify(both)), (8, 0, "pass"))
+        self.assertEqual((seen["visits"], seen["opened"]), ([False, True, True], 3))
+        # Another chat, then back: nothing is read again.
+        self.ask("Words", chat=12)
+        back = self.ask("Again", turns=[first, after, both], chat=11)
+        self.assertEqual((back["usage"]["image_ms"], relay.verify(back), seen["opened"]), (0, "pass", 3))
+
+    def test_stop_while_borrowing_gives_the_memory_back(self):
+        seen = self.crowded()
+        stopped = self.ask("Look", (sample(shade=3), sample(shade=4)), chat=13, stop=True)
+        self.assertEqual((stopped["ended"], stopped["error"], seen["open"]), ("stopped", "", 1))
+        self.assertEqual(relay.verify(self.ask("Words", chat=13)), "pass")
+
+    def test_cpu_reads_the_image_when_borrowing_is_not_enough(self):
+        seen = self.crowded(room_when_lent=1)
+        reply = self.ask("Look", (sample(shade=5),), chat=14)
+        self.assertEqual((reply["error"], reply["usage"]["image_device"], relay.verify(reply)), ("", "CPU", "pass"))
+        self.assertEqual((seen["visits"], seen["open"]), ([False], 1))
+
+    def test_failed_rebuild_reports_it_and_loads_again(self):
+        seen = self.crowded()
+        self.assertEqual(self.ask("Words", chat=15)["error"], "")
+        seen["broken"] = True
+        self.assertIn("ran out of memory", self.ask("Look", (sample(shade=6),), chat=15)["error"])
+        self.assertEqual(relay.verify(self.ask("Look", (sample(shade=6),), chat=15)), "pass")
+
+    def test_without_a_graphics_card_the_chat_memory_stays(self):
+        with mock.patch("llama_cpp._internals.LlamaContext.close") as close:
+            reply = self.ask("Look", (sample(shade=7),), chat=16)
+        self.assertEqual((reply["error"], reply["usage"]["image_device"], close.called), ("", "CPU", False))
+
+    def test_older_image_is_read_again_if_memory_cannot_be_trimmed(self):
+        first = self.ask("Look", (sample(shade=8),), chat=17)
+        with mock.patch("llama_cpp._internals.LlamaContext.kv_cache_seq_rm", return_value=False), \
+                mock.patch.object(images, "READINGS_KEPT", 0):
+            self.ask("Other", (sample(shade=9),), chat=18)
+            reply = self.ask("More", turns=[first], chat=17)
+        self.assertEqual((reply["error"], relay.verify(reply)), ("", "pass"))
+        self.assertGreater(reply["usage"]["image_ms"], 0)
+
     def test_model_without_a_vision_file(self):
         plain = self.spec._replace(vision="", vision_sha256="")
         self.assertIn("vision file", self.ask("Look", (sample(),), spec=plain)["error"])

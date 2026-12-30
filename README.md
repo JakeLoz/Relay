@@ -78,7 +78,7 @@ Image support needs two files: the model and the vision file published with it, 
 
 An image can use up to 1,024 input tokens, or a third of the model's input budget if that's less. Fine print may be lost, so crop to the part that matters.
 
-The vision file needs its own graphics memory. If there isn't enough free, Relay reads images on the CPU and says so. That can take most of a minute for a large image. Closing other apps that use the GPU can help.
+The vision file needs its own graphics memory. If other apps are using too much of it, Relay sets the chat's working memory aside, reads the image on the GPU and rebuilds the chat. That adds a few seconds. If there still isn't room, Relay reads the image on the CPU and says so, which can take most of a minute for a large image. Closing other apps that use the GPU can help.
 
 ## Switch models mid-chat
 

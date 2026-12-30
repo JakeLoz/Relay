@@ -960,7 +960,49 @@ def load_model(key):
         def forget(self):
             self.placed = ()
             self.reset()
-            self._ctx.kv_cache_clear()
+            if not self.lost:
+                self._ctx.kv_cache_clear()
+
+        def look(self, prompt, keep, stop, output):
+            """Read the images that are new to this chat. Returns the time spent and how much memory is still held."""
+            vision, spent = self.vision, 0.0
+            if not vision.unread(prompt, keep):
+                return spent, keep
+            if not vision.gpu and vision.fits() is False:
+                # Something else is using the graphics card. The chat's own memory takes a second or two
+                # to rebuild, so lend its space to the vision file. The CPU can need most of a minute.
+                output.put(("phase", "Making room on the GPU"))
+                self.forget()
+                self._ctx.close()
+                keep = 0
+            try:
+                with vision.reader() as reader:
+                    vision.read_on = "GPU" if reader.gpu else "CPU"
+                    for part in vision.unread(prompt, keep):
+                        if stop.is_set():
+                            raise InterruptedError
+                        output.put(("phase", "Reading image" if reader.gpu else "Reading image on the CPU"))
+                        begun = time.perf_counter()
+                        reading = reader.encode(part)
+                        spent += time.perf_counter() - begun
+                        vision.keep(part, reading, prompt)
+            finally:
+                if self.lost:
+                    self.rebuild()
+                output.put(("phase", "Preparing"))
+            return spent, keep
+
+        @property
+        def lost(self):
+            """The chat's memory was set aside and not rebuilt. Nothing can run until it is."""
+            return self._ctx.ctx is None
+
+        def rebuild(self):
+            from llama_cpp._internals import LlamaContext
+            try:
+                self._ctx = LlamaContext(model=self._model, params=self.context_params, verbose=self.verbose)
+            except ValueError:
+                raise RuntimeError("The graphics card ran out of memory. Close other apps that use it, then try again.") from None
 
         def read(self, prompt, stop, output):
             """Evaluate a prompt with images. Reuse whatever the last reply left in memory."""
@@ -973,22 +1015,17 @@ def load_model(key):
                 self.forget()
             self.placed = ()
             at = fresh = 0
-            spent = 0.0
             try:
+                spent, keep = self.look(prompt, keep, stop, output)
                 for part in prompt.parts:
                     end = at + part.positions
                     if end > keep:
                         if stop.is_set():
                             raise InterruptedError
                         if part.chunk:
-                            output.put(("phase", "Reading image" if self.vision.gpu else "Reading image on the CPU"))
-                            begun = time.perf_counter()
-                            values = self.vision.encode(part)
-                            spent += time.perf_counter() - begun
-                            self.n_tokens = self.vision.place(self.ctx, part, values, at, self.n_batch)
+                            self.n_tokens = self.vision.place(self.ctx, part, at, self.n_batch)
                             self.input_ids[at:end] = 0
                             fresh += len(part.ids)
-                            output.put(("phase", "Preparing"))
                         else:
                             text = part.ids[max(0, keep - at):]
                             self.eval(text)
@@ -1071,7 +1108,7 @@ class Engine:
             if isinstance(tokens, images.Prompt):
                 tokens, u["image_ms"] = llm.read(tokens, self.stop, output)
                 u["image_tokens"] = llm.ids["prompt"].count(-1)
-                u["image_device"] = "GPU" if llm.vision.gpu else "CPU"
+                u["image_device"] = llm.vision.read_on
             elif llm.placed:
                 llm.forget()
             for chunk in llm(tokens, max_tokens=cfg.summary if summary else cfg.reply,
@@ -1286,6 +1323,9 @@ class Engine:
             except Exception as exc:
                 record["state"] = "error"
                 error = str(exc) or "Could not load the model. Try the smaller model."
+                if llm and llm.lost:
+                    llm.close()
+                    llm = None  # The next message loads it again.
                 if details:
                     self.output.put(("details", details))
             u, first = record["usage"], record.get("first")

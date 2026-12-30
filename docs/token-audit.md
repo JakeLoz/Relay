@@ -46,7 +46,7 @@ The CSV contains numbers, status, UTC timestamps and model information. It omits
 - **K** counts end-of-generation markers separately. They are excluded from I and J.
 - **L**, **M** and **U** show full, omitted and summarized exchanges for a reply. Failed, pending and empty answers are excluded from eligible history. A stopped reply with text can be included. Earlier app versions did not record U.
 - **T** identifies the call. Use the filter on T to separate replies from summary work. Keep both types when reconciling conversation totals.
-- **AA** counts the input tokens that came from images. They are already in F. **AB** is the time spent reading images, in milliseconds. It is zero when a follow-up reuses an image. Both are blank for calls without images.
+- **AA** counts the input tokens that came from images. They are already in F. **AB** is the time spent reading images, in milliseconds. It is zero when Relay already has the image in memory. Loading the vision file and making room on a busy GPU count toward **Elapsed** and **First text** only. Both are blank for calls without images.
 - **V** records generation speed in output tokens per second. It is blank for earlier app versions or calls with fewer than two output tokens.
 
 Paste this formula in AC2 and fill down. Column S is the app's own check. A blank input count means the attempt was unmeasured. Rows marked **legacy** preserve older token totals without local token IDs. For those calls Relay checks only that input plus output equals the recorded total. Include them in token totals and skip the local runtime checks.
@@ -90,7 +90,7 @@ These checks establish internal consistency. They cannot detect every change to 
 
 **Style and attachments** can change input size. A personality and any custom instructions become part of the system prompt. Select a file under a saved question and choose **Sent excerpts** to inspect the text used in that request. Long documents use excerpts selected for the question. Use **Attach again** to ask about a different section. Scanned pages without selectable text require OCR in another tool.
 
-**Images** count as input tokens. A larger image uses more, up to 1,024 or a third of the input budget. Follow-ups count an image again and usually reuse it from memory. When a chat outgrows the model's input, older images are left out and the summary is given only their file names. A model without a vision file also gets just the file name.
+**Images** count as input tokens. A larger image uses more, up to 1,024 or a third of the input budget. Follow-ups count an image again and usually reuse it from memory. Making room for a new image on a busy GPU clears that memory, so the next **Fresh input** covers the whole prompt. When a chat outgrows the model's input, older images are left out and the summary is given only their file names. A model without a vision file also gets just the file name.
 
 **Prompt tokens** include system instructions, chat formatting, selected prior messages and the current question. Earlier text is counted again when sent again. A chat can total more than 4,096 tokens across many requests. Saving a whole conversation does not expand the model's context.
 
