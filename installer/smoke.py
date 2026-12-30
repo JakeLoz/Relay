@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 
@@ -11,7 +12,7 @@ def check_bundle(exe, model=None):
     exe = Path(exe).resolve(strict=True)
     base = exe.parent / "_internal"
     for name in ("assets/Relay.ico", "docs/token-audit.md", "docs/journal.md", "ThirdPartyNotices.txt",
-                 "LICENSE", "llama_cpp/lib/llama.dll", "llama_cpp/lib/ggml-vulkan.dll"):
+                 "LICENSE", "llama_cpp/lib/llama.dll", "llama_cpp/lib/ggml-vulkan.dll", "llama_cpp/lib/mtmd.dll"):
         if not (base / name).is_file():
             raise RuntimeError("Missing file in package: " + name)
     for path in exe.parent.rglob("*"):
@@ -42,7 +43,13 @@ def check_bundle(exe, model=None):
         writer.add_blank_page(width=72, height=72)
         writer.write(str(pdf))
         assert "No selectable text" in json.loads(run("--extract", pdf))["error"]
-        print("PASS packaged text and PDF workers", flush=True)
+        # A 2 x 2 bitmap: a header, then two padded rows of blue, green and red bytes.
+        bitmap = work / "sample.bmp"
+        bitmap.write_bytes(b"BM" + struct.pack("<IHHIIiiHHIIiiII", 70, 0, 0, 54, 40, 2, 2, 1, 24, 0, 16, 0, 0, 0, 0)
+                           + bytes([255, 0, 0, 0, 255, 0, 0, 0]) * 2)
+        image = json.loads(run("--extract", bitmap))
+        assert (image["name"], image["width"], image["height"]) == (bitmap.name, 2, 2)
+        print("PASS packaged text, PDF and image workers", flush=True)
         args = [model.resolve(strict=True)] if model else []
         output = run("--test", *args, timeout=240 if args else 90)
         checks = [b"PASS resume", b"PASS opt-in update manager"]

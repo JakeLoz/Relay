@@ -1,6 +1,6 @@
 # <img src="assets/relay.svg" width="34" alt=""> Relay
 
-Relay is a Windows desktop app for running open-weight GGUF models on your PC. Pick a model, switch mid-conversation, or compare two models on the same prompt.
+Relay is a Windows desktop app for running open-weight GGUF models on your PC. Pick a model, switch mid-conversation, or compare two models on the same prompt. Vision models can also read images you attach.
 
 **[Download Relay v0.1.1 for Windows x64](https://github.com/JakeLoz/Relay/releases/download/v0.1.1/Relay-Setup-0.1.1-x64.exe)** · [SHA-256 checksum](https://github.com/JakeLoz/Relay/releases/download/v0.1.1/Relay-Setup-0.1.1-x64.exe.sha256) · [Latest release](https://github.com/JakeLoz/Relay/releases/latest)
 
@@ -68,6 +68,18 @@ The start screen shows file size, context and maximum reply tokens. Click a mode
 
 ![Context settings for Qwen3.5 4B show 4,096 tokens split into 3,072 for input and 1,024 for the reply.](docs/screenshots/context-settings.webp)
 
+## Ask about an image
+
+Image support needs two files: the model and the vision file published with it, usually named `mmproj`. The Download list includes Qwen3-VL 4B and 8B.
+
+1. In **Models → Download**, list the files for a vision model and keep **Include image support** checked. For a model you already have, select it in **My models** and choose **Add vision file**. Relay checks that the two files match.
+2. Select **Attach**, or copy a screenshot and press **Ctrl+V** in the prompt box. PNG, JPEG, BMP, GIF and TIFF files work, up to 32 MiB each. An animated GIF uses its first frame. You can attach up to four files to a message.
+3. Send your question. Images stay in the chat, so you can ask follow-ups without attaching them again.
+
+An image can use up to 1,024 input tokens, or a third of the model's input budget if that's less. Fine print may be lost, so crop to the part that matters.
+
+The vision file needs its own graphics memory. If there isn't enough free, Relay reads images on the CPU and says so. That can take most of a minute for a large image. Closing other apps that use the GPU can help.
+
 ## Switch models mid-chat
 
 Choose a different model at the top of the chat before sending your next message. In this example, Qwen3.5 4B sorted four numbers. I switched to Qwen3-VL 8B and asked it to reverse the list without repeating the numbers.
@@ -86,7 +98,7 @@ Open **Compare** (**Ctrl+K**) to bring your current draft into the comparison wi
 
 | Feature | Where the data goes |
 | --- | --- |
-| Local chat | The model runs on your PC. Relay stores history, settings, extracted attachment text and token IDs in `%LOCALAPPDATA%\Relay\history.sqlite3`. This database has no app-level encryption. Deleting a chat overwrites its text in the file. Exports, backups and copied branches keep theirs. |
+| Local chat | The model runs on your PC. Relay stores history, settings, extracted attachment text, attached images and token IDs in `%LOCALAPPDATA%\Relay\history.sqlite3`. It saves a resized copy of each image without the original's metadata, such as location. This database has no app-level encryption. Deleting a chat overwrites its text and images in the file. Exports, backups and copied branches keep theirs. |
 | Installation and updates | Setup asks before fetching a missing Visual C++ runtime from Microsoft. Update checks read the public GitHub release metadata. Relay downloads the checksum and installer only when you request them. No chat or model data is included. |
 | Downloads | Listing and downloading models contacts Hugging Face and its file hosts. Downloaded models go in `%LOCALAPPDATA%\Relay\models`. |
 | Exports | You choose the destination. Treat journal excerpts, token IDs and logs as private. Keep them outside the source folder. |
@@ -102,7 +114,7 @@ Run these commands from the project folder after setup. Both checks work offline
 .\.venv\Scripts\python.exe -I -B relay.py --test
 ```
 
-The first command checks the model library, history, journal, upgrades, token accounting and update verification. The second checks the Windows interface at four window sizes, model selection, comparison setup, chat recovery and draft restoration using an in-memory database.
+The first command checks the model library, history, journal, upgrades, token accounting, update verification and image handling. The image tests build a tiny random model, so they check the steps and not the quality of an answer. The second checks the Windows interface at four window sizes, model selection, comparison setup, chat recovery and draft restoration using an in-memory database.
 
 ## License
 

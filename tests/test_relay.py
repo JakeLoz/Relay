@@ -56,7 +56,7 @@ class LibraryTests(unittest.TestCase):
         self.history.save(turn)
         self.library.hide(model.name)
         saved = self.history.load(chat["id"])
-        self.assertEqual(relay.conversation(saved)[0], [("Which color?", "Pale blue")])
+        self.assertEqual(relay.conversation(saved)[0], [("Which color?", "Pale blue", ())])
         self.assertEqual(saved[0]["details"]["run"], model.snapshot())
         rows = relay.journal_rows(self.history.db, query='"PALE blue" color')
         self.assertEqual([row["id"] for row in rows], [turn["id"]])
@@ -91,7 +91,7 @@ class LibraryTests(unittest.TestCase):
         chat, reply = self.history.start(chat, [turn], local.name, "Next", config=local)
         self.assertEqual(reply["details"]["run"], local.snapshot())
         saved = self.history.load(chat["id"])
-        self.assertEqual(relay.conversation(saved)[0], [("Question", "Old answer")])
+        self.assertEqual(relay.conversation(saved)[0], [("Question", "Old answer", ())])
         self.assertEqual(relay.verify(saved[0]), "legacy")
         self.assertEqual(relay.totals(saved)["total_tokens"], 7)
         self.assertEqual(set(relay.usage_model(relay.history_calls(self.history.db))), {"Old · remote", local.name})
@@ -100,7 +100,8 @@ class LibraryTests(unittest.TestCase):
             relay.export_audit(path, chat, saved)
             with path.open(encoding="utf-8-sig", newline="") as f:
                 reader = csv.DictReader(f)
-                self.assertEqual(reader.fieldnames[-1], "model_sha256")
+                # The audit guide refers to columns by letter, so new ones go at the end: Z, AA and AB.
+                self.assertEqual(reader.fieldnames[25:], ["model_sha256", "image_tokens", "image_ms"])
                 self.assertEqual([r["check"] for r in reader], ["legacy", "unmeasured"])
             path = Path(folder) / "audit.json"
             relay.export_audit(path, chat, saved, detailed=True)

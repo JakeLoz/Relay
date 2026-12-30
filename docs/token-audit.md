@@ -14,7 +14,7 @@ Select a row under **Local models** to start a new conversation with that model.
 2. Use **Save limits** to keep the settings, **Set default** to use the selection for future new chats, or **Use in chat** to select it now. Each model keeps independent limits. Allow at least 768 tokens for input. The draft length guard also scales with the input budget.
 3. Check estimated VRAM before increasing context. The model's native maximum can greatly exceed the memory available on your machine. The estimate adds model file size, approximate key/value cache and a runtime allowance. Reduce context or use smaller weights if a load fails. **Unload** releases the current model when the worker is idle.
 4. Use **Import GGUF** for a trusted single-file chat model. The app references the file in place. Keep it at the same path. The runtime needs a compatible architecture and a supported embedded chat template.
-5. In **Download**, select a public Hugging Face repository or enter its owner/name. Use **Model page** to review provenance and licensing. **List files** looks up unsplit GGUF weights with published checksums. A download starts only after confirmation. The app verifies size and SHA-256 before adding a model to the local library. Folder location is `%LOCALAPPDATA%\Relay\models`. **Hide model** removes the picker entry and leaves the file and chat records intact.
+5. In **Download**, select a public Hugging Face repository or enter its owner/name. Use **Model page** to review provenance and licensing. **List files** looks up unsplit GGUF weights with published checksums. A download starts only after confirmation. The app verifies size and SHA-256 before adding a model to the local library. Folder location is `%LOCALAPPDATA%\Relay\models`. **Hide model** removes the picker entry and leaves the file and chat records intact. **Include image support** also downloads the vision file listed beside the model. For a model you already have, use **Add vision file** in **My models**. Relay loads both files once to confirm they match.
 6. **Compare** (**Ctrl+K**) opens **Compare & benchmark** with a copy of your draft. **Compare answers** runs the question on each selected model in turn using its saved limits. Benchmark uses a fixed prompt capped at 64 output tokens. These tests do not include your conversation, attachments or personality. They are excluded from saved chat totals.
 
 ## 1. Capture a local baseline
@@ -41,17 +41,18 @@ The CSV contains numbers, status, UTC timestamps and model information. It omits
 
 - **F = G + H**. Input equals fresh prompt tokens plus cached prompt tokens.
 - **J = F + I**. Total equals the full prompt plus generated output. Cached tokens are already in F. Do not add them twice.
-- **P = N + O**. Compute time in milliseconds equals native prompt evaluation plus native decode evaluation. Allow 0.001 ms for rounding.
+- **P = N + O + AB**. Compute time in milliseconds equals native prompt evaluation plus native decode evaluation plus image reading. Allow 0.001 ms for rounding.
 - **F ≤ W − X**. W is the active context and X is the reply limit. Output I cannot exceed X on replies or Y on summary calls. Z identifies the model weights by SHA-256. These fields preserve the settings at the time each message was sent.
 - **K** counts end-of-generation markers separately. They are excluded from I and J.
 - **L**, **M** and **U** show full, omitted and summarized exchanges for a reply. Failed, pending and empty answers are excluded from eligible history. A stopped reply with text can be included. Earlier app versions did not record U.
 - **T** identifies the call. Use the filter on T to separate replies from summary work. Keep both types when reconciling conversation totals.
+- **AA** counts the input tokens that came from images. They are already in F. **AB** is the time spent reading images, in milliseconds. It is zero when a follow-up reuses an image. Both are blank for calls without images.
 - **V** records generation speed in output tokens per second. It is blank for earlier app versions or calls with fewer than two output tokens.
 
-Paste this formula in AA2 and fill down. Column S is the app's own check. A blank input count means the attempt was unmeasured. Rows marked **legacy** preserve older token totals without local token IDs. For those calls Relay checks only that input plus output equals the recorded total. Include them in token totals and skip the local runtime checks.
+Paste this formula in AC2 and fill down. Column S is the app's own check. A blank input count means the attempt was unmeasured. Rows marked **legacy** preserve older token totals without local token IDs. For those calls Relay checks only that input plus output equals the recorded total. Include them in token totals and skip the local runtime checks.
 
 ```
-=IF(F2="","unmeasured",IF(S2="legacy","legacy",IF(AND(F2=G2+H2,J2=F2+I2,ABS(P2-N2-O2)<=0.001,F2<=W2-X2,I2<=IF(LEFT(T2,7)="summary",Y2,X2),S2="pass"),"pass","review")))
+=IF(F2="","unmeasured",IF(S2="legacy","legacy",IF(AND(F2=G2+H2,J2=F2+I2,ABS(P2-N2-O2-AB2)<=0.001,F2<=W2-X2,I2<=IF(LEFT(T2,7)="summary",Y2,X2),S2="pass"),"pass","review")))
 ```
 
 For one CSV, compare `=SUM(F:F)`, `=SUM(I:I)` and `=SUM(J:J)` with the input, output and token totals. Compare `=SUM(P:P)/1000` with compute seconds. The app rounds displayed durations after adding the milliseconds. If combining exports from one database, keep the latest row for each combination of chat ID, turn ID and call kind. Treat missing call kinds in older exports as replies.
@@ -61,7 +62,7 @@ For one CSV, compare `=SUM(F:F)`, `=SUM(I:I)` and `=SUM(J:J)` with the input, ou
 **Token IDs** saves a private JSON record (schema 5). Token IDs can be decoded back into text. Keep this file as private as the conversation itself.
 
 1. Match the chat and turn IDs to the CSV. Check the model, runtime, model file hash and limits in the JSON.
-2. Count the entries in `ids.prompt`, `ids.output` and `ids.eog` for a measured turn. They should match F, I and K. The app checks these lengths, totals, limits and time arithmetic when displaying or exporting a row.
+2. Count the entries in `ids.prompt`, `ids.output` and `ids.eog` for a measured turn. They should match F, I and K. An image has no token IDs of its own, so `ids.prompt` holds -1 for each image token. The app checks these lengths, totals, limits and time arithmetic when displaying or exporting a row.
 3. For a second check, run this PowerShell snippet in the folder where you saved the JSON. Replace the example filename with yours. A measured row should show True in each check.
 
 ```powershell
@@ -89,13 +90,15 @@ These checks establish internal consistency. They cannot detect every change to 
 
 **Style and attachments** can change input size. A personality and any custom instructions become part of the system prompt. Select a file under a saved question and choose **Sent excerpts** to inspect the text used in that request. Long documents use excerpts selected for the question. Use **Attach again** to ask about a different section. Scanned pages without selectable text require OCR in another tool.
 
+**Images** count as input tokens. A larger image uses more, up to 1,024 or a third of the input budget. Follow-ups count an image again and usually reuse it from memory. When a chat outgrows the model's input, older images are left out and the summary is given only their file names. A model without a vision file also gets just the file name.
+
 **Prompt tokens** include system instructions, chat formatting, selected prior messages and the current question. Earlier text is counted again when sent again. A chat can total more than 4,096 tokens across many requests. Saving a whole conversation does not expand the model's context.
 
 **Fresh input** is the size of the first evaluation batch passed to the Python runtime after prefix reuse. **Reused** is the rest of the prompt. For example, a measured follow-up used 68 input tokens, of which 49 were reused and 19 were fresh. With 2 generated tokens the total was 70.
 
 **Output tokens** come from sampled token IDs before text filtering. A stop string, incomplete character or hidden marker can make them differ from a count of the displayed reply. Markdown formatting and the usage line are never added to the prompt.
 
-**Compute** sums the runtime's prompt and decode evaluation timers. **First text** (Q) and **Elapsed** (R) measure milliseconds to the first nonempty text chunk and completion. Reply timings start at Send and include setup, loading and any summary work. Summary rows measure just that call. Sum elapsed time across reply rows only to avoid counting the same wait twice. Blank first text means no text arrived. Compare the same model and similar prompt sizes. Separate the first load from warm requests.
+**Compute** sums the runtime's prompt and decode evaluation timers, plus the time spent reading images. **First text** (Q) and **Elapsed** (R) measure milliseconds to the first nonempty text chunk and completion. Reply timings start at Send and include setup, loading and any summary work. Summary rows measure just that call. Sum elapsed time across reply rows only to avoid counting the same wait twice. Blank first text means no text arrived. Compare the same model and similar prompt sizes. Separate the first load from warm requests.
 
 ## 5. Investigate exceptions
 
@@ -106,4 +109,4 @@ These checks establish internal consistency. They cannot detect every change to 
 
 ## Local data
 
-Sent messages, replies, token IDs, extracted attachment text, style settings and measurements are stored in `%LOCALAPPDATA%\Relay\history.sqlite3` without app-level encryption. Sending a document saves the extracted text even if only part fits in the model's input. The app does not keep a separate copy of the original file. Unsent drafts are not saved to disk. Close all Relay windows before copying this database for backup. **History → Delete** removes the selected conversation and its usage rows after confirmation. Other branches, backups, default instructions and exports remain separate.
+Sent messages, replies, token IDs, extracted attachment text, attached images, style settings and measurements are stored in `%LOCALAPPDATA%\Relay\history.sqlite3` without app-level encryption. Sending a document saves the extracted text even if only part fits in the model's input. Sending an image saves a copy resized to about two megapixels or less, without the original's metadata. The app does not keep a separate copy of the original file. Unsent drafts are not saved to disk. Close all Relay windows before copying this database for backup. **History → Delete** removes the selected conversation and its usage rows after confirmation. Other branches, backups, default instructions and exports remain separate.

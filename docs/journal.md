@@ -25,7 +25,7 @@ The chat saves the IDs of the exchanges in scope. Each follow-up searches the sa
 
 ## How recall works
 
-The journal filters the existing local SQLite history by each exchange’s timestamp. It includes completed, reply-limited and stopped answers with text. Interrupted attempts, copied branch history and previous journal replies are excluded from retrieval. An attachment's extracted text isn't indexed separately in Journal.
+The journal filters the existing local SQLite history by each exchange’s timestamp. It includes completed, reply-limited and stopped answers with text. Interrupted attempts, copied branch history and previous journal replies are excluded from retrieval. An attachment's extracted text isn't indexed separately in Journal, and images aren't searched or sent to the model.
 
 The app ranks exchanges using words in your question and search terms. Rarer matching words get more weight. For broad recaps the app samples across the period. It clips long exchanges near relevant words, counts the formatted input with the selected model’s tokenizer, and supplies dated excerpts in time order while reserving room for the answer. Follow-ups can use the earlier recall conversation as well as fresh excerpts. This is keyword retrieval, so alternate names and synonyms can matter.
 
