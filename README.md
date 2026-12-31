@@ -72,7 +72,7 @@ The start screen shows file size, context and maximum reply tokens. Click a mode
 
 ## Ask about an image
 
-Image support needs two files: the model and the vision file published with it, usually named `mmproj`. All three models listed under **Tested with Relay** can read images.
+Image support needs two files: the model and the vision file published with it, usually named `mmproj`. Every model listed under **Tested with Relay** can read images.
 
 1. In **Models → Download**, list the files for a vision model and keep **Include image support** checked. For a model you already have, select it in **My models** and choose **Add vision file**. Relay checks that the two files match.
 2. Select **Attach**, or copy a screenshot and press **Ctrl+V** in the prompt box. PNG, JPEG, BMP, GIF and TIFF files work, up to 32 MiB each. An animated GIF uses its first frame. You can attach up to four files to a message.
