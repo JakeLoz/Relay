@@ -8,7 +8,7 @@ Relay uses Python and Tkinter for the interface and llama.cpp for inference. Cha
 
 In [Running local LLMs in Relay](https://jakelozano.dev/blog/local-llm-selector/), I walk through the model picker and share my benchmark results for Qwen3.5 4B and Qwen3-VL 8B.
 
-![Relay’s local model list shows file size, context and reply limits for three models, with Qwen3.5 4B selected.](docs/screenshots/model-picker.webp)
+![Relay’s start screen lists three local vision-ready models (Gemma 4 E4B, Qwen3-VL 8B Instruct, and Qwen3.5 4B) with file sizes, context windows, and reply limits. Qwen3.5 4B is selected as default.](docs/screenshots/model-picker.webp)
 
 ## Install on Windows
 
@@ -63,12 +63,15 @@ On first launch, Relay opens an empty model library. The screenshots show an exa
 2. You can also use **Download**. Choose **View files** on a model tested with Relay, or paste a public Hugging Face link. Select a GGUF file to see the total download size and estimated GPU memory at a 4,096-token context. Both estimates update when you toggle **Include image support**. Review the model page and license, then select **Download selected**. Relay checks compatibility before asking for confirmation and verifies the published size and SHA-256 digest of each downloaded file.
 
    "Tested" means that exact file answered text and image questions correctly in Relay. It does not mean the model is always right. Models labelled as uncensored, abliterated or similar are marked **Altered**, because they can also give unsafe advice. Relay can only recognize the ones that say so.
+
+![Relay’s Download tab lists four tested vision models (Qwen3.5 4B, Qwen3-VL 8B, Gemma 4 E4B, and Qwen3.5 9B) with download sizes including image support and GPU memory fit estimates.](docs/screenshots/download-models.webp)
+
 3. In **My models**, choose a model and adjust **Context** and **Max reply**. The bar shows how many tokens remain for input as you type. A 4,096-token context with a 1,024-token reply limit leaves 3,072 tokens for instructions, history and the new message. Reduce the context if you run out of memory.
 4. Choose **Set default** if you want to start future chats with this model. **Use in chat** saves your limits and switches to the model. **Save limits** keeps the current chat on its existing model.
 
 On the start screen, click a model row to select it, then type in the prompt box. Open **Models** with **Ctrl+M** and press **Ctrl+F** to search your library by name or architecture. To pick up where you left off, choose **Resume last chat** (**Ctrl+R**) or open **History** (**Ctrl+H**).
 
-![Context settings for Qwen3.5 4B show 4,096 tokens split into 3,072 for input and 1,024 for the reply.](docs/screenshots/context-settings.webp)
+![Context settings for Qwen3.5 4B in My models show 4,096 tokens split into 3,072 for input and 1,024 for the reply, with a live VRAM estimate and vision file controls.](docs/screenshots/context-settings.webp)
 
 ## Ask about an image
 
@@ -92,7 +95,7 @@ Choose a different model at the top of the chat before sending your next message
 
 Open **Compare** (**Ctrl+K**) to bring your current draft into the comparison window. Edit the prompt and select two models, then choose **Compare answers** to run them one at a time. **Benchmark speed** uses a fixed counting prompt and caps each reply at 64 tokens or the model's lower reply limit. Neither run includes your chat history.
 
-![One benchmark run with 64 output tokens per model shows 90.1 tokens per second for Qwen3.5 4B and 60.9 for Qwen3-VL 8B.](docs/screenshots/benchmark.webp)
+![One benchmark run with 64 output tokens per model shows 77.8 tokens per second for Qwen3.5 4B and 54.6 for Qwen3-VL 8B.](docs/screenshots/benchmark.webp)
 
 **Usage** shows the token counts and timing for saved chats. The [token audit guide](docs/token-audit.md) explains how to check an export. The [journal guide](docs/journal.md) shows how to search older conversations by date and ask questions about selected exchanges.
 
