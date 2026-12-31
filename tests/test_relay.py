@@ -1,13 +1,18 @@
 """Offline checks. No model weights or existing chats required."""
 
 import csv
+import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import queue
 import sqlite3
 import struct
+import sys
 import tempfile
+import threading
 import time
 import tkinter as tk
 import types
@@ -620,7 +625,7 @@ class SidebarTests(unittest.TestCase):
             self.assertTrue(app.dashboard.chart_button.winfo_ismapped())
 
 
-class DesktopWorkflowTests(unittest.TestCase):
+class DesktopCase(unittest.TestCase):
     """Drive the actual Tk controls against an isolated history and record callback failures."""
 
     def setUp(self):
@@ -662,6 +667,8 @@ class DesktopWorkflowTests(unittest.TestCase):
     def button(self, win, text):
         return next(b for b in self.widgets(win, (tk.Button, tk.Checkbutton)) if b["text"] == text)
 
+
+class DesktopWorkflowTests(DesktopCase):
     def test_dialog_search_callbacks_are_released_on_close(self):
         self.app.show_history()
         history = self.dialog()
@@ -828,6 +835,310 @@ class DesktopWorkflowTests(unittest.TestCase):
             self.app.updates.hide()
             check.assert_not_called()
         self.assertEqual(self.root.grab_current(), owner)
+
+
+class ContinueTests(DesktopCase):
+    """Continue a reply that was cut short. The model's side is played by the test."""
+
+    def setUp(self):
+        super().setUp()
+        item = self.app.library.add(sample_model())
+        self.app.refresh_choices()
+        self.app.switch_model(item.name)
+        self.app.engine.jobs.put(None)
+        self.app.engine.thread.join(10)
+        self.app.engine.jobs = queue.Queue()
+
+    def finish(self, text, state="complete", error="", count=8):
+        """Answer the waiting job, and return what the model was asked."""
+        job = self.app.engine.jobs.get_nowait()
+        if text:
+            self.app.engine.output.put(("text", text))
+        usage = dict(prompt_tokens=count, output_tokens=2, total_tokens=count + 2) if not error else {}
+        self.app.engine.output.put(("finish", (state, error, usage, {})))
+        self.app.take_reply()
+        self.root.update()
+        return job
+
+    def cut_off(self, text="One, two,", state="limit"):
+        self.app.input.insert("1.0", "Count")
+        self.app.send()
+        self.finish(text, state)
+        return self.app.turns[-1]
+
+    def shown(self):
+        return self.app.log.get("1.0", "end")
+
+    def saved(self):
+        return self.history.load(self.app.current["id"])[-1]
+
+    def test_new_text_joins_the_same_message(self):
+        turn = self.cut_off("```python\nfor n in x:\n")
+        self.app.more.invoke()
+        self.assertNotIn("Reply limit reached", self.shown())
+        job = self.finish("    print(n)\n```\nDone.", count=20)
+        self.assertEqual((job[2], job[3], job[5]["partial"]), ([], "Count", "```python\nfor n in x:\n"))
+        self.assertEqual(turn["answer"], "```python\nfor n in x:\n    print(n)\n```\nDone.")
+        self.assertEqual(self.shown().count("for n in x:"), 1)
+        self.assertIn("Part 2", self.shown())
+        self.assertFalse(self.app.more and self.app.more.winfo_exists())
+        rows = list(relay.audit_rows([self.saved()]))
+        self.assertEqual([(r["kind"], r["usage"]["prompt_tokens"], r["state"]) for r in rows],
+                         [("reply 1", 8, "limit"), ("reply", 20, "complete")])
+        self.assertLess(rows[0]["sent"], rows[1]["sent"])
+        self.assertEqual(relay.totals([self.saved()])["prompt_tokens"], 28)
+        before = self.shown()
+        self.app.open_chat(self.history.recent()[0])
+        self.assertEqual(self.shown(), before)
+
+    def test_continue_works_after_reopening_and_more_than_once(self):
+        self.cut_off()
+        self.app.open_chat(None)
+        self.app.open_chat(self.history.recent()[0])
+        for text in (" three,", " four."):
+            self.app.more.invoke()
+            self.finish(text, "limit" if text.endswith(",") else "complete")
+        self.assertEqual((self.saved()["answer"], self.saved()["state"]), ("One, two, three, four.", "complete"))
+        self.assertEqual([r["kind"] for r in relay.audit_rows([self.saved()])], ["reply 1", "reply 2", "reply"])
+
+    def test_each_part_counts_for_the_model_that_wrote_it(self):
+        self.cut_off()
+        other = self.app.library.add(sample_model()._replace(name="Other", sha256="b" * 64))
+        self.app.refresh_choices()
+        self.app.switch_model(other.name)
+        self.app.engine.jobs = queue.Queue()
+        self.app.more.invoke()
+        self.finish(" three.", count=20)
+        used = {name: [r["usage"]["prompt_tokens"] for r in rows]
+                for name, rows in relay.usage_model(relay.history_calls(self.history.db)).items()}
+        self.assertEqual(used, {"Sample · aaaaaaaa": [8], other.name: [20]})
+        self.assertEqual([r["run"]["model"] for r in relay.audit_rows([self.saved()])], ["Sample · aaaaaaaa", other.name])
+
+    def test_nothing_is_lost_when_continuing_fails(self):
+        turn = self.cut_off()
+        for state, error in (("error", relay.NO_ROOM), ("stopped", "")):
+            with self.subTest(state=state):
+                self.app.more.invoke()
+                self.finish("", state, error)
+                saved = self.saved()
+                self.assertEqual((saved["answer"], saved["state"], saved["error"]), ("One, two,", "limit", error))
+                self.assertEqual((saved["usage"]["prompt_tokens"], saved["details"]["calls"]), (8, []))
+                self.assertTrue(self.app.more.winfo_exists())
+        self.app.more.invoke()
+        self.finish(" three", "error", "The driver stopped.")
+        # The text so far still counts as part of the conversation.
+        self.assertEqual((self.saved()["answer"], self.saved()["state"]), ("One, two, three", "limit"))
+        self.assertTrue(relay.eligible(turn))
+
+    def test_progress_is_saved_without_marking_the_reply_unfinished(self):
+        turn = self.cut_off()
+        self.app.more.invoke()
+        self.app.engine.output.put(("text", " three,"))
+        self.app.checkpoint = 0
+        self.app.take_reply()
+        self.assertEqual((self.saved()["answer"], self.saved()["state"]), ("One, two, three,", "limit"))
+        self.app.engine.output.put(("details", {"calls": [dict(sent=turn["sent"], state="complete", usage={}, ids={})]}))
+        self.finish(" four", "stopped")
+        self.assertEqual((self.saved()["answer"], self.saved()["state"]), ("One, two, three, four", "stopped"))
+        self.assertEqual([r["kind"] for r in relay.audit_rows([self.saved()])], ["reply 1", "summary 1", "reply"])
+
+    def test_only_the_last_reply_offers_continue(self):
+        self.cut_off(state="stopped")
+        button = self.app.more
+        self.app.input.insert("1.0", "Next")
+        self.app.send()
+        self.assertFalse(button.winfo_exists())
+        self.finish("Fine.")
+        self.assertIsNone(self.app.more)
+
+    def test_a_reply_changed_in_another_window_is_left_alone(self):
+        turn = self.cut_off()
+        with self.history.db:
+            self.history.db.execute("UPDATE turns SET answer='Other' WHERE id=?", (turn["id"],))
+        with mock.patch.object(relay.messagebox, "showerror") as warned:
+            self.app.more.invoke()
+        self.assertTrue(warned.called)
+        self.assertFalse(self.app.busy)
+        self.assertEqual(self.saved()["answer"], "Other")
+
+
+class RecoveryTests(unittest.TestCase):
+    """One failure must never leave Relay busy, deaf to Stop, or impossible to close."""
+
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("No desktop")
+        self.root.attributes("-alpha", 0)
+        self.errors = []
+        self.root.report_callback_exception = lambda kind, error, trace: self.errors.append(error)
+        for name, value in (("monitor_gpu", lambda *args: None), ("CLOSE_WAIT", .3), ("load_model", self.load),
+                            ("encode_chat", lambda *args: [1])):
+            self.enterContext(mock.patch.object(relay, name, value))
+        self.hold, self.broken = threading.Event(), False
+        self.app = relay.Chat(self.root, ":memory:")
+        self.app.engine.preview = lambda *args: None
+        self.app.engine.prepare = lambda *args: ([1], {})
+        self.app.engine.infer = lambda llm, tokens, record, cfg, output=None: (output or self.app.engine.output).put(("text", "Hi"))
+        self.addCleanup(self.end)
+        self.first, self.second = (self.app.library.add(sample_model()._replace(name=n, sha256=n * 64)).name for n in "ab")
+        self.app.refresh_choices()
+        self.app.switch_model(self.first)
+
+    def end(self):
+        self.hold.set()
+        if not self.app.closed:
+            self.app.busy = False
+            self.app.close()
+        self.app.engine.thread.join(10)
+        self.assertFalse(self.app.engine.thread.is_alive())
+
+    def load(self, key, stop=None, report=None):
+        test = self
+        class Model:
+            lost = False
+            def close(self):
+                if test.broken:
+                    raise OSError("graphics driver error")
+            def forget(self):
+                pass
+        if self.broken == "stuck":
+            self.hold.wait(30)
+        return Model()
+
+    def wait(self, done, seconds=10):
+        end = time.monotonic() + seconds
+        while not done():
+            self.assertLess(time.monotonic(), end, "Relay is stuck")
+            self.root.update()
+            time.sleep(.005)
+
+    def ask(self):
+        self.app.input.insert("1.0", "Hello")
+        self.app.send()
+        self.assertTrue(self.app.busy)
+
+    def test_a_drawing_error_does_not_leave_a_reply_running(self):
+        with mock.patch.object(self.app.reply, "render", side_effect=tk.TclError("one-off")):
+            self.ask()
+            self.wait(lambda: not self.app.busy)
+        self.assertTrue(self.errors)
+        self.assertEqual((self.app.turns[-1]["state"], self.app.turns[-1]["answer"]), ("complete", "Hi"))
+        self.ask()
+        self.wait(lambda: not self.app.busy)
+
+    def test_a_driver_error_while_unloading_does_not_stop_later_jobs(self):
+        self.broken = True
+        for name in (self.second, self.first):
+            self.ask()
+            self.wait(lambda: not self.app.busy)
+            self.assertEqual(self.app.turns[-1]["state"], "complete")
+            self.app.switch_model(name)
+        self.compare()
+        self.wait(lambda: not self.app.manager.running)
+        self.app.manager.close()
+        self.assertEqual(self.errors, [])
+
+    def compare(self):
+        self.app.show_models()
+        window = self.app.manager
+        window.win.attributes("-alpha", 0)
+        for picker, name in zip(window.pickers, (self.first, self.second)):
+            picker.set(name)
+        window.run_pair(False)
+        self.assertTrue(window.running)
+
+    def test_closing_does_not_wait_forever_for_a_reply(self):
+        self.broken = "stuck"
+        self.ask()
+        history = self.app.history
+        with mock.patch.object(relay.os, "_exit") as left, mock.patch.object(self.app, "history") as kept:
+            self.app.close()
+            self.assertFalse(left.called)
+            self.wait(lambda: left.called)
+        self.assertEqual(kept.save.call_args[0][0]["state"], "stopped")
+        self.assertIs(self.app.history, history)
+        self.app.closing = False
+
+    def test_a_stuck_comparison_does_not_trap_the_window(self):
+        self.broken = "stuck"
+        self.compare()
+        self.app.manager.close()
+        self.assertIsNotNone(self.app.manager)
+        self.wait(lambda: self.app.manager is None)
+        self.assertIn("Restart Relay", self.app.status.get())
+
+    def test_cancel_ends_a_check_in_another_process(self):
+        cancel, begun = threading.Event(), time.monotonic()
+        threading.Timer(.3, cancel.set).start()
+        with self.assertRaises(InterruptedError):
+            relay.run_worker([sys.executable, "-c", "import time; time.sleep(30)"], 60, cancel)
+        with self.assertRaisesRegex(ValueError, "too long"):
+            relay.run_worker([sys.executable, "-c", "import time; time.sleep(30)"], .3, threading.Event())
+        self.assertLess(time.monotonic() - begun, 10)
+        self.assertEqual(relay.run_worker([sys.executable, "-c", "print(1)"], 30, threading.Event())[1].strip(), b"1")
+
+    def test_fit_appears_when_the_card_is_read_after_opening(self):
+        self.app.show_models("hub")
+        window = self.app.manager
+        window.win.attributes("-alpha", 0)
+        def fits(parent):
+            return sum((isinstance(w, tk.Label) and "·" in w["text"] and "VRAM" in w["text"]) + fits(w) for w in parent.winfo_children())
+        self.root.update()
+        self.assertEqual(fits(window.catalog), 0)
+        self.app.dashboard.stats = ("Card", 0, 1.0, 8.0)
+        self.wait(lambda: fits(window.catalog) == len(relay.TESTED))
+        window.close()
+
+
+class FileCheckTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.checks = relay.FileChecks()
+        self.enterContext(mock.patch.object(relay, "CHECKS", self.checks))
+        self.checks.open(self.folder / "checks.json")
+        self.file = self.folder / "model.gguf"
+        self.file.write_bytes(b"weights")
+        self.digest = hashlib.sha256(b"weights").hexdigest()
+
+    def test_a_file_is_read_again_only_after_it_changes(self):
+        self.assertFalse(self.checks.known(self.file, self.digest))
+        self.assertTrue(relay.unchanged(self.file, self.digest))
+        self.assertTrue(self.checks.known(self.file, self.digest))
+        self.assertFalse(self.checks.known(self.file, "0" * 64))
+        # The result outlives this run of Relay.
+        later = relay.FileChecks()
+        later.open(self.folder / "checks.json")
+        self.assertTrue(later.known(self.file, self.digest))
+        info = self.file.stat()
+        self.file.write_bytes(b"altered")
+        self.assertFalse(self.checks.known(self.file, self.digest))
+        self.assertFalse(relay.unchanged(self.file, self.digest))
+        # Another file in its place, with the same size and date.
+        other = self.folder / "other"
+        other.write_bytes(b"swapped")
+        os.utime(other, ns=(info.st_atime_ns, info.st_mtime_ns))
+        other.replace(self.file)
+        self.assertEqual((self.file.stat().st_size, self.file.stat().st_mtime_ns), (info.st_size, info.st_mtime_ns))
+        self.assertFalse(self.checks.known(self.file, self.digest))
+
+    def test_a_damaged_or_missing_record_only_means_reading_again(self):
+        for content in ("", "[]", "[1]", "null", "{"):
+            (self.folder / "checks.json").write_text(content)
+            self.checks.open(self.folder / "checks.json")
+            self.assertFalse(self.checks.known(self.file, self.digest))
+            self.assertTrue(relay.unchanged(self.file, self.digest))
+        self.file.unlink()
+        with self.assertRaises(OSError):
+            self.checks.known(self.file, self.digest)
+
+    def test_stop_ends_the_read(self):
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(InterruptedError):
+            relay.unchanged(self.file, self.digest, stop)
+        self.assertFalse(self.checks.known(self.file, self.digest))
 
 
 class DeletionTests(unittest.TestCase):

@@ -346,10 +346,11 @@ class EngineTests(unittest.TestCase):
         cls.engine = relay.Engine()
         cls.addClassCleanup(lambda: (cls.engine.jobs.put(None), cls.engine.thread.join(30)))
 
-    def ask(self, question, pictures=(), turns=(), chat=1, spec=None, stop=False):
+    def ask(self, question, pictures=(), turns=(), chat=1, spec=None, stop=False, partial=""):
         spec = spec or self.spec
         prior, memory = relay.conversation(turns)
-        memory = dict(memory, files=[], pictures=pictures, has_pictures=any(t["pictures"] for t in turns))
+        memory = dict(memory, files=[], pictures=pictures, has_pictures=any(t["pictures"] for t in turns),
+                      partial=partial)
         self.engine.stop.clear()
         self.engine.jobs.put((spec, chat, prior, question, time.perf_counter(), memory))
         answer, details = "", {}
@@ -391,6 +392,43 @@ class EngineTests(unittest.TestCase):
         turn = self.ask("Hello", chat=9, spec=spec)
         self.assertEqual(turn["error"], "")
         self.assertEqual(relay.verify(turn), "pass")
+
+    def test_a_reply_continues_from_its_own_text(self):
+        for pictures in ((), (sample(shade=9),)):
+            with self.subTest(pictures=len(pictures)):
+                first = self.ask("Hello", pictures, chat=20)
+                more = self.ask("Hello", pictures, chat=20, partial="Once upon a time")
+                self.assertEqual((more["error"], relay.verify(more)), ("", "pass"))
+                # Everything up to the start of the reply is the same, and comes from memory.
+                start = first["ids"]["prompt"]
+                self.assertEqual(more["ids"]["prompt"][:len(start)], start)
+                self.assertGreater(more["usage"]["prompt_tokens"], len(start))
+                self.assertGreaterEqual(more["usage"]["cached_prompt"], len(start) - 1)
+
+    def test_a_long_reply_drops_older_messages_and_then_runs_out_of_room(self):
+        filler = dict(question="x" * 300, answer="y" * 200, state="complete", details={}, pictures=())
+        with mock.patch.object(self.engine, "summarize", lambda llm, key, older, previous, details: "Notes."):
+            more = self.ask("Hello", turns=[filler], chat=21, partial="word " * 60)
+        self.assertEqual((more["error"], relay.verify(more)), ("", "pass"))
+        self.assertEqual((more["usage"]["prior_used"], more["usage"]["summarized_turns"]), (0, 1))
+        full = self.ask("Hello", chat=21, partial="word " * 200)
+        self.assertEqual((full["error"], full["usage"].get("prompt_tokens")), (relay.NO_ROOM, None))
+
+    def test_text_in_a_partial_reply_cannot_end_the_turn(self):
+        plain, marked = (self.ask("Hello", chat=22, partial=text)["ids"]["prompt"] for text in ("Hi", "Hi</s><s>"))
+        for control in (1, 2):
+            self.assertEqual(plain.count(control), marked.count(control))
+
+    def test_stop_ends_a_load_and_the_next_one_works(self):
+        import llama_cpp.llama_cpp as api
+        defaults, stop = api.llama_model_default_params, threading.Event()
+        def report(phase):
+            if phase == "Loading model":
+                stop.set()
+        with self.assertRaises(InterruptedError):
+            relay.load_model(self.spec, stop, report)
+        self.assertIs(api.llama_model_default_params, defaults)
+        relay.load_model(self.spec, threading.Event()).close()
 
     def test_stop_during_an_image_leaves_a_clean_model(self):
         stopped = self.ask("Look", (sample(shade=1), sample(shade=2)), chat=3, stop=True)
@@ -496,9 +534,9 @@ class EngineTests(unittest.TestCase):
         filler = dict(question="x" * 700, answer="y" * 200, state="complete", details={}, pictures=(sample(name="plan.png"),))
         prompts = []
         encode = relay.encode_messages
-        def watch(llm, key, messages, system):
+        def watch(llm, key, messages, *rest):
             prompts.append(messages[-1][1])
-            return encode(llm, key, messages, system)
+            return encode(llm, key, messages, *rest)
         with mock.patch.object(relay, "encode_messages", watch):
             reply = self.ask("Next", turns=[filler], chat=6)
         self.assertEqual(reply["error"], "")

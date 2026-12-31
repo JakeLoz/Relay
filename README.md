@@ -69,6 +69,8 @@ On first launch, Relay opens an empty model library. The screenshots show an exa
 3. In **My models**, choose a model and adjust **Context** and **Max reply**. The bar shows how many tokens remain for input as you type. A 4,096-token context with a 1,024-token reply limit leaves 3,072 tokens for instructions, history and the new message. Reduce the context if you run out of memory.
 4. Choose **Set default** if you want to start future chats with this model. **Use in chat** saves your limits and switches to the model. **Save limits** keeps the current chat on its existing model.
 
+If a reply stops at the limit, or you stop it, choose **Continue** under it. The new text joins the same message. If you close Relay during a reply, it saves the text that has arrived.
+
 On the start screen, click a model row to select it, then type in the prompt box. Open **Models** with **Ctrl+M** and press **Ctrl+F** to search your library by name or architecture. To pick up where you left off, choose **Resume last chat** (**Ctrl+R**) or open **History** (**Ctrl+H**).
 
 ![Context settings for Qwen3.5 4B in My models show 4,096 tokens split into 3,072 for input and 1,024 for the reply, with a live VRAM estimate and vision file controls.](docs/screenshots/context-settings.webp)
@@ -105,7 +107,7 @@ Open **Compare** (**Ctrl+K**) to bring your current draft into the comparison wi
 | --- | --- |
 | Local chat | The model runs on your PC. Relay stores history, settings, extracted attachment text, attached images and token IDs in `%LOCALAPPDATA%\Relay\history.sqlite3`. It saves a resized copy of each image without the original's metadata, such as location. This database has no app-level encryption. Deleting a chat overwrites its text and images in the file. Exports, backups and copied branches keep theirs. |
 | Installation and updates | Setup asks before fetching a missing Visual C++ runtime from Microsoft. Update checks read the public GitHub release metadata. Relay downloads the checksum and installer only when you request them. No chat or model data is included. |
-| Downloads | Listing and downloading models contacts Hugging Face and its file hosts. Downloaded models go in `%LOCALAPPDATA%\Relay\models`. |
+| Downloads | Listing and downloading models contacts Hugging Face and its file hosts. Downloaded models go in `%LOCALAPPDATA%\Relay\models`. Relay checks a model's SHA-256 before its first load and again when the file changes. It keeps the results in `file-checks.json` in the Relay folder. |
 | Exports | You choose the destination. Treat journal excerpts, token IDs and logs as private. Keep them outside the source folder. |
 
 On upgrade, previous conversations stay in History. If the original model is unavailable, Relay selects the local default for the next reply. Relay leaves any credentials saved by older versions in Windows Credential Manager untouched.
@@ -119,7 +121,7 @@ Run these commands from the project folder after setup. Both checks work offline
 .\.venv\Scripts\python.exe -I -B relay.py --test
 ```
 
-The first command checks the model library, history, journal, upgrades, token accounting, update verification and image handling. The image tests build a tiny random model, so they check the steps and not the quality of an answer. The second checks the Windows interface at four window sizes, model selection, comparison setup, chat recovery and draft restoration using an in-memory database.
+The first command checks the model library, history, journal, upgrades, token accounting, update verification, image handling, continued replies and recovery from failures. The image tests build a tiny random model, so they check the steps and not the quality of an answer. The second checks the Windows interface at four window sizes, model selection, comparison setup, chat recovery and draft restoration using an in-memory database.
 
 ## License
 
