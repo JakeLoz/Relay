@@ -2,7 +2,7 @@
 
 Relay is a Windows desktop app for running open-weight GGUF models on your PC. Pick a model, switch mid-conversation, or compare two models on the same prompt. Vision models can also read images you attach.
 
-**[Download Relay v0.2.0 for Windows x64](https://github.com/JakeLoz/Relay/releases/download/v0.2.0/Relay-Setup-0.2.0-x64.exe)** · [SHA-256 checksum](https://github.com/JakeLoz/Relay/releases/download/v0.2.0/Relay-Setup-0.2.0-x64.exe.sha256) · [Latest release](https://github.com/JakeLoz/Relay/releases/latest)
+**[Download Relay v0.2.1 for Windows x64](https://github.com/JakeLoz/Relay/releases/download/v0.2.1/Relay-Setup-0.2.1-x64.exe)** · [SHA-256 checksum](https://github.com/JakeLoz/Relay/releases/download/v0.2.1/Relay-Setup-0.2.1-x64.exe.sha256) · [Latest release](https://github.com/JakeLoz/Relay/releases/latest)
 
 Relay uses Python and Tkinter for the interface and llama.cpp for inference. Chat, summaries, journal recall and benchmarks all run locally.
 
@@ -14,7 +14,7 @@ In [Running local LLMs in Relay](https://jakelozano.dev/blog/local-llm-selector/
 
 Relay targets Windows 10 and 11 x64 with a Vulkan-capable GPU and driver. The installer includes Python and the inference runtime.
 
-1. Download the installer and matching `.sha256` file above. Relay v0.2.0 is unsigned, so Windows may show an unknown publisher. [Verify the checksum](docs/windows-installer.md#verify-a-download) before opening the installer.
+1. Download the installer and matching `.sha256` file above. Relay v0.2.1 is unsigned, so Windows may show an unknown publisher. [Verify the checksum](docs/windows-installer.md#verify-a-download) before opening the installer.
 2. Open setup. Review the install folder, shortcuts and system checks before selecting **Install**. The desktop shortcut is optional. If a required Visual C++ library is missing, setup asks before downloading Microsoft's verified x64 installer.
 3. Follow the live file list. Choose **Open the full setup log in Notepad** on the last page to inspect the details. Logs can contain personal Windows paths.
 4. Launch Relay from the Start menu. Select **Import GGUF** for a file you already have, or **Download** to pick a tested model or paste a Hugging Face link. Model downloads are separate and can take several gigabytes.
