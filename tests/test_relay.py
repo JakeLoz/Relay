@@ -176,6 +176,9 @@ class HubTests(unittest.TestCase):
                 relay.model_link(text)
 
     def test_file_choice(self):
+        for name in ("dflash-M-Q4_K_M.gguf", "M-Repair-LoRA.gguf", "M-lora-Q4_K_M.gguf"):
+            with self.subTest(name=name), self.listing([name, "M-Exploration-Q8_0.gguf"]):
+                self.assertEqual([f["name"] for f in relay.hub_files("a/b")], ["M-Exploration-Q8_0.gguf"])
         names = ["M-Q2_K.gguf", "M-Q3_K_M.gguf", "M-Q4_K_M.gguf", "M-Q5_K_M.gguf", "M-Q8_0.gguf", "mtp-M.gguf",
                  "mmproj-F16.gguf", "M-00001-of-00002.gguf"]
         for listed, wanted, first in [
@@ -246,7 +249,7 @@ class DownloadWindowTests(unittest.TestCase):
         vision = dict(repo=repo, name="mmproj-F16.gguf", sha256="e" * 64, size=2**30)
         digest = next((m.sha256 for m in relay.TESTED if m.repo == repo), "d" * 64)
         return [dict(repo=repo, name=wanted or "M-Q4_K_M.gguf", sha256=digest, size=int(5.3 * 2**30), vision=vision,
-                     altered="heretic" in repo)]
+                     altered="heretic" in repo, problem=relay.NEWER_RUNTIME if "novel" in repo else "")]
 
     def settle(self):
         until = time.monotonic() + 10
@@ -276,9 +279,8 @@ class DownloadWindowTests(unittest.TestCase):
         self.assertEqual(self.asked, [(relay.TESTED[0].repo, ""), ("a/M-heretic-GGUF", "M-Q5_K_M.gguf")])
         self.assertTrue(window.warning.winfo_manager())
         self.assertNotIn("Tested", window.remote_info.get())
-        with mock.patch.object(relay.messagebox, "askyesno", return_value=False) as ask:
-            window.download()
-        self.assertIn(relay.ALTERED_NOTICE, ask.call_args[0][1])
+        self.assertEqual(window.warning.cget("text"), relay.ALTERED_NOTICE)
+        self.assertIn(relay.ALTERED_NOTICE, self.press_download("", True).call_args[0][1])
 
         # A bad link leaves nothing selected that could be downloaded by mistake.
         window.repo.set("https://example.com/a/b")
@@ -287,6 +289,31 @@ class DownloadWindowTests(unittest.TestCase):
         with mock.patch.object(relay.messagebox, "askyesno") as ask:
             window.download()
         ask.assert_not_called()
+
+    def press_download(self, problem, altered=False):
+        """Press Download with a given verdict, and decline if Relay asks to go ahead."""
+        with mock.patch.object(relay, "check_remote", lambda *args: (problem, altered)), \
+                mock.patch.object(relay.messagebox, "askyesno", return_value=False) as ask:
+            self.window.download()
+            self.settle()
+        return ask
+
+    def test_models_relay_cannot_run(self):
+        window = self.window
+        window.choose("a/novel-GGUF")
+        self.settle()
+        self.assertEqual(window.warning.cget("text"), relay.NEWER_RUNTIME)
+        self.press_download(relay.NEWER_RUNTIME).assert_not_called()
+        self.assertEqual(window.status.get(), "Nothing was downloaded.")
+        # The page can be wrong about one file. The file itself decides.
+        self.press_download("").assert_called_once()
+        self.assertFalse(window.warning.winfo_manager())
+        # A page that says nothing, and a file that turns out not to work.
+        window.choose("a/M-GGUF")
+        self.settle()
+        self.assertFalse(window.warning.winfo_manager())
+        self.press_download(relay.OTHER_FORMAT).assert_not_called()
+        self.assertEqual(window.warning.cget("text"), relay.OTHER_FORMAT)
 
     def test_altered_label_in_my_models(self):
         window = self.window

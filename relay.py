@@ -2,10 +2,12 @@
 import csv
 import ctypes as ct
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 import json
 import re
 import sqlite3
+import struct
 import subprocess
 import time
 from tkinter import filedialog, messagebox, simpledialog
@@ -759,13 +761,39 @@ def encode_messages(llm, key, messages, system):
     return images.Prompt(parts)
 
 
+NEWER_RUNTIME = "Relay cannot run this model yet. It needs a newer runtime than the one Relay includes."
+OTHER_FORMAT = "Relay cannot read this file format. Try a Q4_K_M file from the same page."
+
+
+def load_problem(log):
+    """Say why the runtime refused a file, from what it logged."""
+    for words, message in (
+            ("unknown model architecture", NEWER_RUNTIME), ("unknown pre-tokenizer", NEWER_RUNTIME),
+            ("unknown tokenizer", NEWER_RUNTIME),
+            ("CLIP cannot be used", "This is a vision file. Choose the model it was published with."),
+            ("invalid ggml type", OTHER_FORMAT), ("REMOVED, use", OTHER_FORMAT)):
+        if words in log:
+            return message
+    return "The runtime could not read this GGUF. Check the model architecture and file."
+
+
 def inspect_gguf(path):
     # This runs in a short-lived child process, without loading weights onto the GPU.
     import llama_cpp as api
     from llama_cpp._internals import LlamaModel
     params = api.llama_model_default_params()
     params.vocab_only, params.n_gpu_layers = True, 0
-    model = LlamaModel(path_model=str(path),params=params,verbose=False)
+    log = []
+    @api.llama_log_callback
+    def keep(level, text, _):
+        log.append(text.decode("utf-8","replace"))
+    api.llama_log_set(keep,None)
+    try:
+        model = LlamaModel(path_model=str(path),params=params,verbose=False)
+    except ValueError:
+        raise ValueError(load_problem("".join(log))) from None
+    finally:
+        api.llama_log_set(api._logger.llama_log_callback,None)
     try:
         meta = model.metadata()
         arch = meta["general.architecture"]
@@ -861,6 +889,8 @@ TESTED = (
 # Words publishers use for models whose refusals were removed. An unlabelled model is not caught.
 ALTERED = re.compile("uncensor|decensor|abliter|obliterat|heretic|derestrict", re.I)
 ALTERED_NOTICE = "This model has been altered to refuse less. It may also give unsafe advice."
+# Files that only work alongside a model, and parts of a split one.
+HELPER = re.compile(r"^(mtp|dflash)-|adapter|imatrix|(?<![a-z])lora(?![a-z])|-\d+-of-\d+", re.I)
 REPO = re.compile(r"[\w-][\w.-]*/[\w-][\w.-]*", re.ASCII)
 
 
@@ -891,6 +921,116 @@ def model_link(text):
     if not REPO.fullmatch(text):
         raise ValueError("Paste a Hugging Face model link, or type owner/name.")
     return text, wanted
+
+
+class Header:
+    """The start of a GGUF file: its settings, vocabulary and list of weights, without the weights."""
+    LIMIT = 128*1024**2
+    SIZES = {0:1,1:1,2:2,3:2,4:4,5:4,6:4,7:1,10:8,11:8,12:8}
+
+    def __init__(self, source, cancel):
+        self.source, self.cancel = source, cancel
+        self.data, self.at = bytearray(), 0
+        if self.take(4) != b"GGUF":
+            raise ValueError("This is not a GGUF file.")
+        self.take(4)
+        weights, settings = self.number("Q"), self.number("Q")
+        for _ in range(settings):
+            self.take(self.number("Q"))
+            self.value(self.number("I"))
+        self.settings = (settings, bytes(self.data[24:self.at]))
+        self.formats = set()
+        for _ in range(weights):
+            self.take(self.number("Q"))
+            self.take(8*self.number("I"))
+            self.formats.add(self.number("I"))
+            self.take(8)
+
+    def take(self, count):
+        end = self.at+count
+        if end > self.LIMIT:
+            raise OverflowError("The file header is larger than expected.")
+        while len(self.data) < end:
+            if self.cancel.is_set():
+                raise InterruptedError("Cancelled")
+            chunk = self.source.read(min(512*1024,self.LIMIT))
+            if not chunk:
+                raise ValueError("The file ends too early.")
+            self.data += chunk
+        start, self.at = self.at, end
+        return self.data[start:end]
+
+    def number(self, kind):
+        return struct.unpack("<"+kind,self.take(struct.calcsize(kind)))[0]
+
+    def value(self, kind):
+        if kind == 8:
+            self.take(self.number("Q"))
+        elif kind == 9:
+            kind, count = self.number("I"), self.number("Q")
+            if kind in self.SIZES:
+                self.take(self.SIZES[kind]*count)
+            else:
+                for _ in range(count):
+                    self.value(kind)
+        elif kind in self.SIZES:
+            self.take(self.SIZES[kind])
+        else:
+            raise ValueError("The file has an unknown setting.")
+
+
+def text_field(text):
+    return struct.pack("<Q",len(text))+text
+
+
+def write_stand_in(path, settings, formats=()):
+    """Write a GGUF with real settings and one empty weight per format, so the runtime can judge both."""
+    count, data = settings
+    with Path(path).open("xb") as out:
+        out.write(b"GGUF"+struct.pack("<IQQ",3,len(formats),count)+data)
+        for i,kind in enumerate(sorted(formats)):
+            out.write(text_field(b"weight.%d" % i)+struct.pack("<IQIQ",1,0,kind,0))
+        out.write(bytes(2048))
+
+
+@lru_cache(None)
+def runtime_knows(architecture):
+    """Ask the runtime about a model design, using a file that names it and holds nothing else."""
+    import tempfile
+    entry = text_field(b"general.architecture")+struct.pack("<I",8)+text_field(architecture.encode())
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder)/"design.gguf"
+        write_stand_in(path,(1,entry))
+        try:
+            inspect_local(path,lambda message:None,None,"")
+        except (ValueError,OSError,subprocess.SubprocessError) as exc:
+            return str(exc) != NEWER_RUNTIME
+    return True
+
+
+def check_remote(entry, report, cancel):
+    """Read the start of a published file and let the runtime judge it. Return any problem and the altered label."""
+    import tempfile
+    from urllib.parse import quote
+    digest = entry["sha256"]
+    if any(model.sha256==digest for model in TESTED) or (DATA_DIR/"models"/(digest+".gguf")).exists():
+        return "", entry["altered"]
+    report("Checking that Relay can run this model…")
+    with hub_open(f'https://huggingface.co/{entry["repo"]}/resolve/{entry["revision"]}/{quote(entry["name"])}') as response:
+        try:
+            header = Header(response,cancel)
+        except OverflowError:
+            return "", entry["altered"]  # Too unusual to judge early. The check after the download still applies.
+        except ValueError as exc:
+            return str(exc), entry["altered"]
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder)/"start.gguf"
+        write_stand_in(path,header.settings,header.formats)
+        try:
+            item = inspect_local(path,report,cancel,"")
+        except ValueError as exc:
+            return str(exc), entry["altered"]
+    return "", entry["altered"] or item.altered
 
 
 def file_order(name):
@@ -936,6 +1076,9 @@ def hub_files(repo, wanted=""):
     if not re.fullmatch("[0-9a-f]{40}",revision):
         raise ValueError("Missing model revision.")
     altered = bool(ALTERED.search(" ".join([repo,str(data.get("id","")),*map(str,data.get("tags") or ())])))
+    # The page names one design for all its files. A download still checks the chosen file itself.
+    design = (data.get("gguf") or {}).get("architecture")
+    known = not isinstance(design,str) or runtime_knows(design[:100])
     files, vision = [], []
     for entry in data["siblings"]:
         filename = entry["rfilename"]
@@ -943,12 +1086,13 @@ def hub_files(repo, wanted=""):
         digest = lfs.get("sha256","")
         size = lfs.get("size",0)
         if (not re.fullmatch(r"[\w. +()-]+\.gguf",filename,re.I) or
-                re.search(r"^mtp-|adapter|imatrix|-\d+-of-\d+",filename,re.I) or
+                HELPER.search(filename) or
                 not re.fullmatch("[0-9a-f]{64}",digest) or not isinstance(size,int) or size <= 0):
             continue
         found = vision if re.search("mmproj",filename,re.I) else files
         found.append(dict(repo=repo,revision=revision,name=filename,sha256=digest,size=size,
-                          altered=altered or bool(ALTERED.search(filename))))
+                          altered=altered or bool(ALTERED.search(filename)),
+                          problem="" if known else NEWER_RUNTIME))
     # Prefer the smallest vision file. Publishers offer Q8_0, then F16 and larger ones.
     for item in files if vision else ():
         item["vision"] = min(vision,key=lambda f:f["size"])
@@ -2424,8 +2568,7 @@ class ModelManager:
         self.image_choice = tk.Checkbutton(bar,variable=self.with_images,bg=self.BG,fg="white",activebackground=self.BG,
                                            activeforeground="white",selectcolor="#4a464e",font=("Segoe UI",10),
                                            command=self.describe_file)
-        self.warning = tk.Label(bar,text=ALTERED_NOTICE,bg=self.BG,fg="#ffcf82",anchor="w",justify="left",
-                                font=("Segoe UI Semibold",10))
+        self.warning = tk.Label(bar,bg=self.BG,anchor="w",justify="left",wraplength=520,font=("Segoe UI Semibold",10))
         self.text(bar,var=self.remote_info)
         self.remote = self.app.table(self.hub,[("GGUF file",365),("Download",110),("GPU memory*",170)])
         self.remote.bind("<<TreeviewSelect>>",self.describe_file)
@@ -2498,7 +2641,8 @@ class ModelManager:
         self.remote_info.set("   ·   ".join(about)+"\n"+note)
         self.image_choice.pack_forget()
         self.warning.pack_forget()
-        if item["altered"]:
+        if item["problem"] or item["altered"]:
+            self.warning.configure(text=item["problem"] or ALTERED_NOTICE,fg="#ffbcaa" if item["problem"] else "#ffcf82")
             self.warning.pack(anchor="w",pady=(2,0))
         if item.get("vision"):
             self.image_choice.configure(text=f'Include image support ({item["vision"]["size"]/2**30:.2f} GiB more)')
@@ -2508,7 +2652,18 @@ class ModelManager:
         if not self.remote.selection():
             self.status.set("Choose a tested model or paste a link first.")
             return
-        item=self.files[int(self.remote.selection()[0])]
+        self.checked=self.files[int(self.remote.selection()[0])]
+        self.start("check",lambda:check_remote(self.checked,self.report,self.cancel))
+
+    def confirm(self,problem,altered):
+        """Continue a download once the runtime has judged the start of the file."""
+        item=self.checked
+        item.update(problem=problem,altered=altered)
+        self.describe_file()
+        if problem:
+            self.status.set("Nothing was downloaded.")
+            return
+        self.status.set("Relay can run this model.")
         self.vision_entry=item.get("vision") if self.with_images.get() else None
         extra=self.vision_entry
         size=(item["size"]+(extra["size"] if extra else 0))/2**30
@@ -2622,6 +2777,8 @@ class ModelManager:
             found = self.wanted.lower() in data[0]["name"].lower()
             self.status.set(f'{data[0]["name"]} is selected. Choose Download selected, or pick another file.' if found
                             else "Relay cannot use the linked file, so it selected another one from this page.")
+        elif self.kind=="check":
+            self.confirm(*data)
         elif self.kind=="trial":
             self.status.set("Some tests failed. See each result." if self.failed else "Test complete. Both models released.")
         else:

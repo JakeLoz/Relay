@@ -240,6 +240,83 @@ class PromptTests(unittest.TestCase):
             self.assertEqual(relay.verify(dict(turn, usage=usage | change)), "review")
 
 
+class EarlyCheckTests(unittest.TestCase):
+    """Judge a published file from its first part. The runtime is real and the server is not."""
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.path = Path(folder.name)
+        tiny_model(cls.path / "text.gguf")
+        tiny_vision(cls.path / "mmproj.gguf")
+        cls.model = (cls.path / "text.gguf").read_bytes()
+
+    def check(self, data, **entry):
+        self.served = io.BytesIO(data)
+        entry = dict(repo="a/b", revision="c" * 40, name="M.gguf", sha256="d" * 64, size=len(data), altered=False) | entry
+        with mock.patch.object(relay, "hub_open", lambda url: self.served), \
+                mock.patch.object(relay, "DATA_DIR", self.path):
+            return relay.check_remote(entry, lambda message: None, threading.Event())
+
+    def test_verdict_matches_the_whole_file(self):
+        self.assertEqual(self.check(self.model), ("", False))
+        header = relay.Header(io.BytesIO(self.model), threading.Event())
+        self.assertEqual(header.formats, {0})
+        start = self.path / "start.gguf"
+        relay.write_stand_in(start, header.settings, header.formats)
+        self.assertEqual(relay.inspect_gguf(start), relay.inspect_gguf(self.path / "text.gguf"))
+
+    def test_only_the_start_is_read(self):
+        source = io.BytesIO(self.model + bytes(8 * 1024**2))
+        relay.Header(source, threading.Event())
+        self.assertLessEqual(source.tell(), 512 * 1024)
+
+    def test_models_the_runtime_cannot_run(self):
+        self.assertEqual(self.check(self.model.replace(b"llama", b"novel")), (relay.NEWER_RUNTIME, False))
+        self.assertIn("vision file", self.check((self.path / "mmproj.gguf").read_bytes())[0])
+        self.assertIn("chat template", self.check(self.model.replace(b"tokenizer.chat_template", b"tokenizer.some_template"))[0])
+        # Format 31 was withdrawn and 99 does not exist. The first weight's format follows its two dimensions.
+        at = self.model.index(b"token_embd.weight") + len(b"token_embd.weight") + 4 + 16
+        for kind in (31, 99):
+            changed = self.model[:at] + struct.pack("<I", kind) + self.model[at + 4:]
+            self.assertEqual(self.check(changed)[0], relay.OTHER_FORMAT)
+
+    def test_damaged_files_are_refused(self):
+        for data in (b"", b"<html>", self.model[:900]):
+            with self.subTest(size=len(data)):
+                self.assertTrue(self.check(data)[0])
+        # Impossible lengths are not followed. The check after the download still refuses the file.
+        self.assertEqual(self.check(self.model[:60] + b"\xff" * 900), ("", False))
+
+    def test_label_inside_the_file_is_found(self):
+        name = lambda text: struct.pack("<Q", 12) + b"general.name" + struct.pack("<IQ", 8, len(text)) + text
+        settings = struct.unpack_from("<Q", self.model, 16)[0]
+        named = self.model[:16] + struct.pack("<Q", settings + 1) + name(b"Tiny Uncensored") + self.model[24:]
+        self.assertEqual(self.check(named), ("", True))
+        self.assertEqual(self.check(self.model, altered=True), ("", True))
+
+    def test_cancel_and_known_files(self):
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(InterruptedError):
+            relay.Header(io.BytesIO(self.model), cancel)
+        (self.path / "models").mkdir()
+        (self.path / "models" / ("e" * 64 + ".gguf")).write_bytes(b"")
+        for digest in ("e" * 64, relay.TESTED[0].sha256):
+            self.assertEqual(self.check(b"not read", sha256=digest), ("", False))
+            self.assertEqual(self.served.tell(), 0)
+
+    def test_design_named_on_the_page(self):
+        relay.runtime_knows.cache_clear()
+        self.addCleanup(relay.runtime_knows.cache_clear)
+        for design, problem in (("llama", ""), ("novel", relay.NEWER_RUNTIME), (None, "")):
+            page = dict(sha="c" * 40, gguf=dict(architecture=design), siblings=[
+                dict(rfilename="M-Q4_K_M.gguf", lfs=dict(sha256="d" * 64, size=9))])
+            with self.subTest(design=design), \
+                    mock.patch.object(relay, "hub_open", lambda url: io.BytesIO(json.dumps(page).encode())):
+                self.assertEqual(relay.hub_files("a/b")[0]["problem"], problem)
+
+
 class EngineTests(unittest.TestCase):
     """Run Relay's real loading, prompt and reply code on the CPU."""
     @classmethod
