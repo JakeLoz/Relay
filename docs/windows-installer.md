@@ -5,7 +5,7 @@
 Download the Windows x64 installer and its matching `.exe.sha256` file from the same [Relay release](https://github.com/JakeLoz/Relay/releases). In PowerShell, open the download folder and replace the example version with the one you downloaded.
 
 ```powershell
-$file = "Relay-Setup-0.1.1-x64.exe"
+$file = "Relay-Setup-0.2.0-x64.exe"
 $expected = ((Get-Content -LiteralPath "$file.sha256" -Raw) -split '\s+')[0]
 if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) {
     throw "The installer and checksum do not match. Stop here."
