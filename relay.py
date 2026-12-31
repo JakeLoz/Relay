@@ -2020,7 +2020,9 @@ class Surface(tk.Canvas):
 
     def paint(self, fill, edge=None):
         if (fill,edge or fill) != (self["bg"],self.edge):
-            self.configure(bg=fill)
+            # Configuring a canvas also asks for its own width and height again. Repeat the size its
+            # contents need, or it shrinks to one pixel for a moment and everything around it jumps.
+            self.configure(bg=fill,width=self.winfo_reqwidth(),height=self.winfo_reqheight())
             self.edge=edge or fill
             self.draw()
 
@@ -3896,9 +3898,10 @@ class Chat:
         self.render_recents()
 
     def fit_recents(self,event):
-        size=min(12,event.height//36)
-        if self.recent_size!=size:
-            self.recent_size=size
+        old,self.recent_size=self.recent_size,min(12,event.height//36)
+        # Rebuild the rows only when a different number of them fits.
+        most=max(1,len(self.recent_rows))
+        if min(old,most)!=min(self.recent_size,most):
             self.render_recents()
 
     def refresh_sidebar(self):
@@ -3912,20 +3915,39 @@ class Chat:
             self.recents.pack(fill="both",expand=True)
         self.render_recents()
 
+    def open_recent(self,holder):
+        if self.busy or self.unsaved or self.reading or not holder.chat:
+            return
+        self.open_chat(holder.chat)
+        self.hide_overlay()
+
+    def recent_holders(self,count):
+        """Reuse the rows. A new one shows as a white box until Windows paints it."""
+        holders=self.recent_list.winfo_children()
+        while len(holders)<count:
+            holder=tk.Frame(self.recent_list,bg=RAIL,height=34)
+            holder.pack_propagate(False)
+            tool(holder,"",lambda h=holder:self.open_recent(h),hover="#403d44",
+                 anchor="w",padx=10,pady=3).pack(fill="both",expand=True)
+            holders.append(holder)
+        for holder in holders[count:]:
+            holder.pack_forget()
+            holder.chat=None
+            holder.winfo_children()[0].configure(text="",image="")
+        return holders[:count]
+
     def render_recents(self):
-        for child in self.recent_list.winfo_children():
-            child.destroy()
         if self.compact or self.recent_size<1:
+            self.recent_holders(0)
             return
         if not self.current:
             self.resume.pack(fill="x",padx=9,pady=(0,4),before=self.recent_toggle)
         else:
             self.resume.pack_forget()
         self.recent_toggle.configure(text="Show recent chats  ›" if self.recent_private else "Recent chats  ˅")
-        if self.recent_private:
-            return
+        shown=[] if self.recent_private else self.recent_rows[:self.recent_size]
         font=tkfont.Font(family=UI,size=10)
-        for chat in self.recent_rows[:self.recent_size]:
+        for chat,holder in zip(shown,self.recent_holders(len(shown))):
             current=self.current and chat["id"]==self.current["id"]
             name=" ".join(chat["title"].split())
             limit=146 if chat["pinned"] else 178
@@ -3933,19 +3955,14 @@ class Chat:
                 while name and font.measure(name+"…")>limit:
                     name=name[:-1]
                 name+="…"
-            def choose(c=chat):
-                if self.busy or self.unsaved or self.reading:
-                    return
-                self.open_chat(c)
-                self.hide_overlay()
-            holder=tk.Frame(self.recent_list,bg="#49414f" if current else RAIL,height=34)
-            holder.pack(fill="x",padx=9,pady=1)
-            holder.pack_propagate(False)
-            button=tool(holder,name,choose,self.icons["pin"] if chat["pinned"] else None,
-                        fg="#e7dcfb" if current else "#d0cad3",hover="#403d44",
-                        anchor="w",padx=10,pady=3)
-            button.pack(fill="both",expand=True)
-            button.configure(state=self.browse["state"])
+            holder.chat=chat
+            color,ink=("#49414f","#e7dcfb") if current else (RAIL,"#d0cad3")
+            holder.configure(bg=color)
+            holder.winfo_children()[0].configure(
+                text=("  " if chat["pinned"] else "")+name,image=self.icons["pin"] if chat["pinned"] else "",
+                bg=color,fg=ink,activeforeground=ink,state=self.browse["state"])
+            if not holder.winfo_manager():
+                holder.pack(fill="x",padx=9,pady=1)
 
     def toggle_sidebar(self):
         self.sidebar_pref=not self.compact
@@ -5719,7 +5736,7 @@ if __name__ == "__main__":
             app.history.save(turn)
             app.refresh_sidebar()
             root.update()
-            assert app.resume.winfo_ismapped() and not app.recent_list.winfo_children()
+            assert app.resume.winfo_ismapped() and not app.recent_list.pack_slaves()
             app.resume.invoke()
             root.update()
             assert app.current["id"] == chat["id"] and app.model.name == app.library.default

@@ -327,6 +327,78 @@ class DownloadWindowTests(unittest.TestCase):
             self.assertEqual(relay.ALTERED_NOTICE in window.location.get(), altered)
 
 
+class SidebarTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("No desktop")
+        self.root.attributes("-alpha", 0)
+        monitor = mock.patch.object(relay, "monitor_gpu", lambda stop, readings: None)
+        monitor.start()
+        self.addCleanup(monitor.stop)
+        self.app = relay.Chat(self.root, ":memory:")
+        self.addCleanup(self.app.close)
+        self.app.engine.preview = lambda *args: None
+        for title in ("First", "Second", "Third"):
+            chat, turn = self.app.history.start(None, [], "model", title)
+            self.app.history.save(turn | dict(answer="Answer", state="complete"))
+        self.app.open_chat(self.app.history.recent()[0])
+        self.root.update()
+
+    def shown(self):
+        return [row.winfo_children()[0]["text"] for row in self.app.recent_list.pack_slaves()]
+
+    def test_recoloring_a_button_moves_nothing(self):
+        for button, surface, below in ((self.app.new, self.app.new_bg, self.app.models_button),
+                                       (self.app.action, self.app.send_bg, self.app.input)):
+            before = surface.winfo_height(), below.winfo_y()
+            self.assertGreater(before[0], 20)
+            changes = []
+            for widget in (surface, below):
+                widget.bind("<Configure>", lambda event: changes.append((event.widget, event.height)), add="+")
+            for event in ("<Enter>", "<Leave>"):
+                old = surface["bg"]
+                button.event_generate(event)
+                self.root.update()
+                self.assertNotEqual(surface["bg"], old)
+            self.assertEqual(changes, [])
+            self.assertEqual((surface.winfo_height(), below.winfo_y()), before)
+
+    def test_new_chat_button_still_resizes_with_the_sidebar(self):
+        wide = self.app.new_bg.winfo_width()
+        self.app.new_bg.paint("#dfcff9")
+        self.app.toggle_sidebar()
+        self.root.update()
+        self.assertLess(self.app.new_bg.winfo_width(), wide)
+        self.app.toggle_sidebar()
+        self.root.update()
+        self.assertEqual(self.app.new_bg.winfo_width(), wide)
+
+    def test_opening_a_chat_keeps_the_rows(self):
+        rows = self.app.recent_list.pack_slaves()
+        self.assertEqual(self.shown(), ["Third", "Second", "First"])
+        rows[2].winfo_children()[0].invoke()
+        self.root.update()
+        self.assertEqual(self.app.current["title"], "First")
+        self.assertEqual(self.app.recent_list.pack_slaves(), rows)
+        self.assertEqual([row["bg"] for row in rows], [relay.RAIL, relay.RAIL, "#49414f"])
+
+    def test_rows_follow_deleted_pinned_and_hidden_chats(self):
+        ids = {chat["title"]: chat["id"] for chat in self.app.history.recent()}
+        self.app.history.delete(ids["Second"])
+        self.app.history.organize(ids["First"], pinned=1)
+        self.app.refresh_sidebar()
+        self.assertEqual(self.shown(), ["  First", "Third"])
+        self.app.toggle_recents()
+        self.assertEqual(self.shown(), [])
+        for row in self.app.recent_list.winfo_children():
+            self.assertIsNone(row.chat)
+            self.assertEqual(row.winfo_children()[0]["text"], "")
+        self.app.toggle_recents()
+        self.assertEqual(self.shown(), ["  First", "Third"])
+
+
 class DeletionTests(unittest.TestCase):
     SECRET = "private words " * 40
 
