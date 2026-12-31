@@ -807,7 +807,8 @@ def inspect_gguf(path):
         meta = model.metadata()
         arch = meta["general.architecture"]
         native = int(meta.get(arch+".context_length",0))
-        if native < 1024 or int(meta.get("split.count","1")) != 1 or meta.get("general.type","model")!="model":
+        # A split file that was joined again keeps a part count of zero.
+        if native < 1024 or int(meta.get("split.count","1")) > 1 or meta.get("general.type","model")!="model":
             raise ValueError("Use an unsplit text generation model with at least 1,024 context tokens.")
         sample = format_native(model,[("user","Hello")],"Be helpful.")
         if b"Hello" not in sample or not model.tokenize(sample,True,True):

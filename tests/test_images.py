@@ -46,6 +46,8 @@ def gguf(path, meta, tensors=()):
     def value(item):
         if isinstance(item, bool):
             return 7, struct.pack("<?", item)
+        if isinstance(item, np.uint16):
+            return 2, struct.pack("<H", item)
         if isinstance(item, int):
             return 4, struct.pack("<I", item)
         if isinstance(item, float):
@@ -69,7 +71,7 @@ def gguf(path, meta, tensors=()):
     path.write_bytes(head + bytes(-len(head) % 32) + (body or bytes(64)))
 
 
-def tiny_model(path, width=8):
+def tiny_model(path, width=8, parts=None):
     names = ["<unk>", "<bos>", "<eos>", "<start_of_turn>", "<end_of_turn>"]
     names += [f"<0x{n:02X}>" for n in range(256)]
     gguf(path, {
@@ -80,6 +82,7 @@ def tiny_model(path, width=8):
         "tokenizer.ggml.token_type": np.array([2] + [3] * 4 + [6] * 256),
         "tokenizer.ggml.unknown_token_id": 0, "tokenizer.ggml.bos_token_id": 1, "tokenizer.ggml.eos_token_id": 2,
         "tokenizer.chat_template": "{{ '<start_of_turn>' }}{{ '<end_of_turn>' }}",
+        **({} if parts is None else {"split.no": np.uint16(0), "split.count": np.uint16(parts)}),
     }, [("token_embd.weight", width, len(names)), ("output_norm.weight", width), ("output.weight", width, len(names)),
         *((f"blk.0.attn_{n}.weight", width, width) for n in ("q", "k", "v", "output")),
         ("blk.0.attn_norm.weight", width), ("blk.0.ffn_norm.weight", width),
@@ -281,6 +284,13 @@ class EarlyCheckTests(unittest.TestCase):
             changed = self.model[:at] + struct.pack("<I", kind) + self.model[at + 4:]
             self.assertEqual(self.check(changed)[0], relay.OTHER_FORMAT)
 
+    def test_rejoined_files_are_accepted_and_parts_are_not(self):
+        for parts in (0, 1, 2):
+            path = self.path / f"parts-{parts}.gguf"
+            tiny_model(path, parts=parts)
+            with self.subTest(parts=parts):
+                self.assertEqual(self.check(path.read_bytes())[0] == "", parts < 2)
+
     def test_damaged_files_are_refused(self):
         for data in (b"", b"<html>", self.model[:900]):
             with self.subTest(size=len(data)):
@@ -373,6 +383,14 @@ class EngineTests(unittest.TestCase):
         text = self.ask("Words only", chat=2)
         self.assertNotIn("image_tokens", text["usage"])
         self.assertEqual(relay.verify(text), "pass")
+
+    def test_a_rejoined_file_can_be_imported_and_answers(self):
+        path = self.path / "rejoined.gguf"
+        tiny_model(path, parts=0)
+        spec = relay.inspect_local(path, lambda message: None, threading.Event()).limits(2048, 64)
+        turn = self.ask("Hello", chat=9, spec=spec)
+        self.assertEqual(turn["error"], "")
+        self.assertEqual(relay.verify(turn), "pass")
 
     def test_stop_during_an_image_leaves_a_clean_model(self):
         stopped = self.ask("Look", (sample(shade=1), sample(shade=2)), chat=3, stop=True)
