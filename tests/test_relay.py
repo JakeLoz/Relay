@@ -2,14 +2,18 @@
 
 import csv
 import importlib.util
+import io
 import json
 from pathlib import Path
 import sqlite3
 import struct
 import tempfile
+import time
+import tkinter as tk
 import types
 import unittest
 from unittest import mock
+from urllib.error import HTTPError
 
 import relay
 
@@ -112,6 +116,186 @@ class LibraryTests(unittest.TestCase):
             self.assertNotIn("api_cost_usd", report["turns"][0])
             self.assertNotIn("provider", report["turns"][0])
             self.assertEqual(report["turns"][1]["model_sha256"], local.sha256)
+
+
+class AlteredTests(unittest.TestCase):
+    def setUp(self):
+        self.history = relay.History(":memory:")
+        self.addCleanup(self.history.db.close)
+        self.library = relay.ModelLibrary(self.history.db)
+
+    def test_label_is_kept_with_the_weights(self):
+        item = self.library.add(sample_model()._replace(altered=True))
+        self.assertTrue(self.library.models[item.name].altered)
+        self.library.save(item.limits(2048, 512))
+        self.library.hide(item.name)
+        # Importing the same weights again under a plain name keeps the label.
+        item = self.library.add(sample_model()._replace(path="renamed.gguf"))
+        self.assertTrue(self.library.models[item.name].altered)
+        plain = self.library.add(sample_model()._replace(name="Other", sha256="b" * 64))
+        self.assertFalse(self.library.models[plain.name].altered)
+
+    def test_models_added_before_the_label_existed(self):
+        item = self.library.add(sample_model()._replace(name="Sample-9B-Uncensored-Q4_K_M"))
+        self.assertTrue(self.library.models[item.name].altered)
+
+    def test_older_relay_can_still_open_the_library(self):
+        self.library.add(sample_model()._replace(altered=True))
+        config = json.loads(self.history.db.execute("SELECT config FROM local_models").fetchone()[0])
+        self.assertEqual(set(config), {"name", "path", "sha256", "architecture", "native", "cache_bytes",
+                                       "context", "reply"})
+
+
+class HubTests(unittest.TestCase):
+    """Reading links and listing files. Nothing here contacts Hugging Face."""
+
+    def listing(self, names, **data):
+        data = {"sha": "c" * 40, "siblings": [
+            dict(rfilename=name, lfs=dict(sha256=f"{i:064x}", size=(i + 1) * 2**30)) for i, name in enumerate(names)], **data}
+        return mock.patch.object(relay, "hub_open", lambda url: io.BytesIO(json.dumps(data).encode()))
+
+    def test_links_and_names(self):
+        page = "https://huggingface.co/some-one/Model-7B-GGUF"
+        for text, wanted in [
+                ("some-one/Model-7B-GGUF", ""), (page, ""), (page + "/", ""), (f"  <{page}>\n", ""),
+                (page + "/tree/main", ""), (page + "?library=gguf#files", ""),
+                (page.replace("https://", ""), ""), (page.replace("https://", "http://www."), ""),
+                (page + "/blob/main/Model-7B-Q5_K_M.gguf", "Model-7B-Q5_K_M.gguf"),
+                (page + "/resolve/main/Model%207B.gguf?download=true", "Model 7B.gguf"),
+                (page + "?show_file_info=Model-7B-Q6_K.gguf", "Model-7B-Q6_K.gguf"),
+                ("hf.co/some-one/Model-7B-GGUF:Q6_K", "Q6_K"), ("some-one/Model-7B-GGUF:Q8_0", "Q8_0")]:
+            with self.subTest(text=text):
+                self.assertEqual(relay.model_link(text), ("some-one/Model-7B-GGUF", wanted))
+
+    def test_other_links_are_refused(self):
+        for text in ("", "Model-7B", "https://example.com/some-one/Model", "https://huggingface.co.example.com/a/b",
+                     "https://huggingface.co@example.com/a/b", "file:///C:/models/a", "ftp://huggingface.co/a/b",
+                     "https://huggingface.co/some-one", "https://huggingface.co/datasets/some-one/words",
+                     "https://huggingface.co/a/b/tree/old", "https://huggingface.co/..%2F..%2Fapi/b", "a/b/c", "../b"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                relay.model_link(text)
+
+    def test_file_choice(self):
+        names = ["M-Q2_K.gguf", "M-Q3_K_M.gguf", "M-Q4_K_M.gguf", "M-Q5_K_M.gguf", "M-Q8_0.gguf", "mtp-M.gguf",
+                 "mmproj-F16.gguf", "M-00001-of-00002.gguf"]
+        for listed, wanted, first in [
+                (names, "", "M-Q4_K_M.gguf"), (names, "M-Q8_0.gguf", "M-Q8_0.gguf"), (names, "q5_k_m", "M-Q5_K_M.gguf"),
+                (names, "mmproj-F16.gguf", "M-Q4_K_M.gguf"), (["M-Q2_K.gguf", "M-F16.gguf", "M-Q6_K.gguf"], "", "M-Q6_K.gguf")]:
+            with self.subTest(wanted=wanted, first=first), self.listing(listed):
+                files = relay.hub_files("a/b", wanted)
+                self.assertEqual(files[0]["name"], first)
+                self.assertFalse([f for f in files if "mtp" in f["name"] or "mmproj" in f["name"] or "-of-" in f["name"]])
+                self.assertEqual(len(files), len({f["name"] for f in files}))
+
+    def test_altered_models_are_labelled(self):
+        for repo, name, data, altered in [
+                ("a/Model-GGUF", "M-Q4_K_M.gguf", {}, False),
+                ("a/Model-GGUF", "M-Q4_K_M.gguf", dict(tags=["gguf", "text-generation"], id="a/Model-GGUF"), False),
+                ("a/Model-Uncensored", "M-Q4_K_M.gguf", {}, True), ("a/Model-GGUF", "M-heretic-Q4_K_M.gguf", {}, True),
+                ("a/Model-GGUF", "M-Q4_K_M.gguf", dict(tags=["abliterated"]), True),
+                ("a/Model-GGUF", "M-Q4_K_M.gguf", dict(tags=["base_model:b/Model-Abliterated"]), True),
+                ("a/Model-GGUF", "M-Q4_K_M.gguf", dict(id="a/Model-Decensored"), True)]:
+            with self.subTest(repo=repo, name=name, data=data), self.listing([name], **data):
+                self.assertIs(relay.hub_files(repo)[0]["altered"], altered)
+
+    def test_pages_relay_cannot_use(self):
+        for names, data, message in [(["model.safetensors"], {}, "no GGUF files"), (["M-00001-of-00002.gguf"], {}, "split"),
+                                     (["M-Q4_K_M.gguf"], dict(gated="manual"), "sign-in")]:
+            with self.subTest(message=message), self.listing(names, **data), self.assertRaisesRegex(ValueError, message):
+                relay.hub_files("a/b")
+        missing = HTTPError("https://huggingface.co", 401, "Unauthorized", {}, None)
+        with mock.patch.object(relay, "hub_open", side_effect=missing), self.assertRaisesRegex(ValueError, "No public model"):
+            relay.hub_files("a/b")
+
+    def test_tested_models_are_not_altered(self):
+        for model in relay.TESTED:
+            self.assertRegex(model.sha256, "^[0-9a-f]{64}$")
+            self.assertEqual(relay.model_link(model.repo), (model.repo, ""))
+            self.assertFalse(relay.ALTERED.search(model.repo))
+
+    def test_graphics_card_estimate(self):
+        self.assertEqual([relay.gpu_fit(gib, 8.0) for gib in (4.4, 6.6, 7.4, 8.1)], ["Fits", "Fits", "Tight fit", "Too big"])
+        self.assertEqual(relay.gpu_fit(4.4, None), "")
+
+
+class DownloadWindowTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("No desktop")
+        self.root.attributes("-alpha", 0)
+        monitor = mock.patch.object(relay, "monitor_gpu", lambda stop, readings: None)
+        monitor.start()
+        self.addCleanup(monitor.stop)
+        self.app = relay.Chat(self.root, ":memory:")
+        self.addCleanup(self.app.close)
+        self.app.engine.preview = lambda *args: None
+        self.app.dashboard.stats = ("Card", 0, 0, 8.0)
+        self.app.show_models("hub")
+        self.window = self.app.manager
+        self.window.win.attributes("-alpha", 0)
+        self.asked = []
+        patch = mock.patch.object(relay, "hub_files", self.files)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(lambda: self.window.close())
+
+    def files(self, repo, wanted=""):
+        self.asked.append((repo, wanted))
+        vision = dict(repo=repo, name="mmproj-F16.gguf", sha256="e" * 64, size=2**30)
+        digest = next((m.sha256 for m in relay.TESTED if m.repo == repo), "d" * 64)
+        return [dict(repo=repo, name=wanted or "M-Q4_K_M.gguf", sha256=digest, size=int(5.3 * 2**30), vision=vision,
+                     altered="heretic" in repo)]
+
+    def settle(self):
+        until = time.monotonic() + 10
+        while self.window.running and time.monotonic() < until:
+            self.root.update()
+            time.sleep(.01)
+        self.root.update()
+
+    def test_choosing_pasting_and_the_notice(self):
+        window = self.window
+        window.choose(relay.TESTED[0].repo)
+        self.settle()
+        self.assertIn("Tested with Relay", window.remote_info.get())
+        self.assertFalse(window.warning.winfo_manager())
+        self.assertIn("Tight fit", window.remote.set("0", "GPU memory*"))
+        window.image_choice.invoke()
+        self.assertIn("Fits", window.remote.set("0", "GPU memory*"))
+        window.image_choice.invoke()
+
+        # Pasting a link replaces the old text and looks it up. Other text is pasted as usual.
+        with mock.patch.object(window.win, "clipboard_get", lambda: "some words", create=True):
+            self.assertIsNone(window.pasted())
+        link = "https://huggingface.co/a/M-heretic-GGUF/blob/main/M-Q5_K_M.gguf\n"
+        with mock.patch.object(window.win, "clipboard_get", lambda: link, create=True):
+            self.assertEqual(window.pasted(), "break")
+        self.settle()
+        self.assertEqual(self.asked, [(relay.TESTED[0].repo, ""), ("a/M-heretic-GGUF", "M-Q5_K_M.gguf")])
+        self.assertTrue(window.warning.winfo_manager())
+        self.assertNotIn("Tested", window.remote_info.get())
+        with mock.patch.object(relay.messagebox, "askyesno", return_value=False) as ask:
+            window.download()
+        self.assertIn(relay.ALTERED_NOTICE, ask.call_args[0][1])
+
+        # A bad link leaves nothing selected that could be downloaded by mistake.
+        window.repo.set("https://example.com/a/b")
+        window.browse()
+        self.assertFalse(window.files or window.remote.get_children() or window.warning.winfo_manager())
+        with mock.patch.object(relay.messagebox, "askyesno") as ask:
+            window.download()
+        ask.assert_not_called()
+
+    def test_altered_label_in_my_models(self):
+        window = self.window
+        for digest, altered in (("a", True), ("b", False)):
+            item = window.library.add(sample_model()._replace(name="M" + digest, sha256=digest * 64, altered=altered))
+            window.refresh(item.name)
+            row = window.tree.selection()[0]
+            self.assertEqual(window.tree.set(row, "Notes"), "Altered" if altered else "")
+            self.assertEqual(relay.ALTERED_NOTICE in window.location.get(), altered)
 
 
 class DeletionTests(unittest.TestCase):

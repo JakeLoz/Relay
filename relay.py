@@ -555,6 +555,7 @@ class ModelSpec(NamedTuple):
     reply: int = 1024
     vision: str = ""
     vision_sha256: str = ""
+    altered: bool = False
 
     @property
     def image_limit(self):
@@ -599,15 +600,19 @@ class ModelLibrary:
         # Kept apart from the model settings, so an older Relay can still open this library.
         db.execute("""CREATE TABLE IF NOT EXISTS vision_files(
             model_sha256 TEXT PRIMARY KEY, path TEXT NOT NULL, sha256 TEXT NOT NULL)""")
+        db.execute("CREATE TABLE IF NOT EXISTS altered_models(model_sha256 TEXT PRIMARY KEY)")
         self.reload()
 
     def reload(self):
         self.models = {}
         vision = {row[0]: tuple(row)[1:] for row in self.db.execute("SELECT * FROM vision_files")}
+        altered = {row[0] for row in self.db.execute("SELECT model_sha256 FROM altered_models")}
         for row in self.db.execute("SELECT config FROM local_models WHERE visible=1 ORDER BY name"):
             item = ModelSpec(**json.loads(row[0]))
             path, digest = vision.get(item.sha256, ("", ""))
-            item = item._replace(vision=path, vision_sha256=digest)
+            # The name also covers models added before Relay recorded this.
+            item = item._replace(vision=path, vision_sha256=digest,
+                                 altered=item.sha256 in altered or bool(ALTERED.search(item.name+" "+Path(item.path).name)))
             self.models[item.name] = item
         row = self.db.execute("SELECT value FROM preferences WHERE key='default_model'").fetchone()
         self.default = row[0] if row and row[0] in self.models else next(iter(self.models), NO_MODEL.name)
@@ -620,7 +625,7 @@ class ModelLibrary:
                 raise ValueError("That name is already associated with another model.")
             self.db.execute("""INSERT INTO local_models(name,sha256,config) VALUES(?,?,?)
                 ON CONFLICT(name) DO UPDATE SET config=excluded.config, visible=1""",
-                (item.name,item.sha256,json.dumps({k:v for k,v in item._asdict().items() if "vision" not in k})))
+                (item.name,item.sha256,json.dumps({k:v for k,v in item._asdict().items() if "vision" not in k and k!="altered"})))
             if default:
                 self.db.execute("INSERT OR REPLACE INTO preferences VALUES('default_model',?)",(item.name,))
         self.reload()
@@ -633,6 +638,9 @@ class ModelLibrary:
         else:
             label = re.sub(r"[^a-zA-Z0-9._ +()-]", "", item.name).strip()[:52] or "Local model"
             item = item._replace(name=f"{label} · {item.sha256[:8]}")
+        if item.altered:
+            with self.db:
+                self.db.execute("INSERT OR IGNORE INTO altered_models VALUES(?)",(item.sha256,))
         self.save(item)
         if item.vision:
             self.set_vision(item)
@@ -774,7 +782,8 @@ def inspect_gguf(path):
         kv = number("attention.head_count_kv",heads)
         layers = number("block_count",32)//max(1,number("full_attention_interval",1))
         cache = 2*layers*kv*(number("attention.key_length",width)+number("attention.value_length",width))
-        return dict(architecture=arch,native=native,cache_bytes=cache or 131072)
+        about = " ".join(str(value) for key,value in meta.items() if key.startswith("general."))
+        return dict(architecture=arch,native=native,cache_bytes=cache or 131072,altered=bool(ALTERED.search(about)))
     finally:
         model.close()
 
@@ -833,10 +842,68 @@ def inspect_local(path, report, cancel, digest=None):
                      reply=min(1024,context//4),**info)
 
 
-CATALOG = ("Qwen/Qwen2.5-3B-Instruct-GGUF", "Qwen/Qwen2.5-Coder-3B-Instruct-GGUF",
-           "Qwen/Qwen3-VL-4B-Instruct-GGUF", "Qwen/Qwen3-VL-8B-Instruct-GGUF",
-           "bartowski/SmolLM2-1.7B-Instruct-GGUF","bartowski/Qwen2.5-7B-Instruct-GGUF",
-           "bartowski/SmolLM2-135M-Instruct-GGUF")
+class Tested(NamedTuple):
+    """A model that was run in Relay with text and images. The digest names the exact file."""
+    label: str
+    repo: str
+    sha256: str
+    size: int  # Bytes, with the vision file.
+
+
+TESTED = (
+    Tested("Qwen3.5 4B", "unsloth/Qwen3.5-4B-GGUF",
+           "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4", 3413361504),
+    Tested("Qwen3.5 9B", "unsloth/Qwen3.5-9B-GGUF",
+           "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8", 6598688544),
+    Tested("Qwen3-VL 8B", "Qwen/Qwen3-VL-8B-Instruct-GGUF",
+           "67d1659bfe71b89d50b45a4ad1a9e5b997e5bb16ce5da66a6a6167abd569e9e2", 5780074528),
+)
+# Words publishers use for models whose refusals were removed. An unlabelled model is not caught.
+ALTERED = re.compile("uncensor|decensor|abliter|obliterat|heretic|derestrict", re.I)
+ALTERED_NOTICE = "This model has been altered to refuse less. It may also give unsafe advice."
+REPO = re.compile(r"[\w-][\w.-]*/[\w-][\w.-]*", re.ASCII)
+
+
+def model_link(text):
+    """Split a Hugging Face link or name into the repository and the file it asks for, if any."""
+    from urllib.parse import parse_qs, unquote, urlsplit
+    text = text.strip().strip("<>\"'")
+    if re.match(r"(www\.)?(huggingface\.co|hf\.co)/", text, re.I):
+        text = "https://" + text
+    wanted = ""
+    if "://" in text:
+        link = urlsplit(text)
+        host = (link.hostname or "").removeprefix("www.")
+        if link.scheme not in ("https", "http") or host not in ("huggingface.co", "hf.co"):
+            raise ValueError("Use a link from huggingface.co, or type owner/name.")
+        parts = [unquote(part) for part in link.path.split("/") if part]
+        if parts and parts[0] in ("datasets", "spaces", "collections", "papers", "docs", "blog"):
+            raise ValueError("That link is not a model page. Open the model on Hugging Face and copy its link.")
+        if len(parts) > 3 and parts[2] in ("tree", "blob", "resolve") and parts[3] != "main":
+            raise ValueError("That link is for another version of the model. Use a link to its main page.")
+        if len(parts) > 4 and parts[2] in ("blob", "resolve"):
+            wanted = "/".join(parts[4:])
+        else:
+            wanted = parse_qs(link.query).get("show_file_info",[""])[0]
+        text = "/".join(parts[:2])
+    if not wanted:
+        text, _, wanted = text.partition(":")  # Some pages write the file type after the name.
+    if not REPO.fullmatch(text):
+        raise ValueError("Paste a Hugging Face model link, or type owner/name.")
+    return text, wanted
+
+
+def file_order(name):
+    """Prefer Q4_K_M, a common balance of size and quality, then the nearest larger formats."""
+    name = name.lower()
+    formats = ("q4_k_m", "q4_k", "q4", "q5", "q6", "q8", "q3", "f16", "q2")
+    return next((i for i, label in enumerate(formats) if label in name), len(formats))
+
+
+def gpu_fit(gib, total):
+    if not total:
+        return ""
+    return "Fits" if gib <= total - .75 else "Tight fit" if gib <= total else "Too big"
 
 
 def hub_open(url):
@@ -851,14 +918,24 @@ def hub_open(url):
     return urllib.request.build_opener(HubRedirect()).open(url,timeout=30)
 
 
-def hub_files(repo):
-    if not re.fullmatch(r"[\w-][\w.-]*/[\w-][\w.-]*",repo,re.ASCII):
+def hub_files(repo, wanted=""):
+    """List the files Relay can use, starting with the one asked for or the best default."""
+    from urllib.error import HTTPError
+    if not REPO.fullmatch(repo):
         raise ValueError("Use a public Hugging Face repository in owner/name format.")
-    with hub_open(f"https://huggingface.co/api/models/{repo}?blobs=true") as response:
-        data = json.loads(response.read(8*1024**2))
+    try:
+        with hub_open(f"https://huggingface.co/api/models/{repo}?blobs=true") as response:
+            data = json.loads(response.read(8*1024**2))
+    except HTTPError as exc:
+        if exc.code in (401,403,404):
+            raise ValueError(f"No public model found at {repo}. Check the name.") from None
+        raise
+    if data.get("gated"):
+        raise ValueError("This model needs a Hugging Face sign-in, which Relay does not support.")
     revision = data["sha"]
     if not re.fullmatch("[0-9a-f]{40}",revision):
         raise ValueError("Missing model revision.")
+    altered = bool(ALTERED.search(" ".join([repo,str(data.get("id","")),*map(str,data.get("tags") or ())])))
     files, vision = [], []
     for entry in data["siblings"]:
         filename = entry["rfilename"]
@@ -866,17 +943,25 @@ def hub_files(repo):
         digest = lfs.get("sha256","")
         size = lfs.get("size",0)
         if (not re.fullmatch(r"[\w. +()-]+\.gguf",filename,re.I) or
-                re.search(r"adapter|imatrix|-\d+-of-\d+",filename,re.I) or
+                re.search(r"^mtp-|adapter|imatrix|-\d+-of-\d+",filename,re.I) or
                 not re.fullmatch("[0-9a-f]{64}",digest) or not isinstance(size,int) or size <= 0):
             continue
         found = vision if re.search("mmproj",filename,re.I) else files
-        found.append(dict(repo=repo,revision=revision,name=filename,sha256=digest,size=size))
+        found.append(dict(repo=repo,revision=revision,name=filename,sha256=digest,size=size,
+                          altered=altered or bool(ALTERED.search(filename))))
     # Prefer the smallest vision file. Publishers offer Q8_0, then F16 and larger ones.
     for item in files if vision else ():
         item["vision"] = min(vision,key=lambda f:f["size"])
     if not files:
-        raise ValueError("No single-file GGUF weights with published checksums found.")
-    return sorted(files,key=lambda f: ("q4_k_m" not in f["name"].lower(),f["size"]))
+        if any(str(e["rfilename"]).lower().endswith(".gguf") for e in data["siblings"]):
+            raise ValueError("This model's GGUF files are split into parts or in folders, which Relay cannot download.")
+        raise ValueError("This page has no GGUF files. Open its Quantizations list on Hugging Face and copy a link from there.")
+    files.sort(key=lambda f: f["size"])
+    best = min(files,key=lambda f: file_order(f["name"]))
+    if wanted:
+        best = next((f for f in files if f["name"].lower()==wanted.lower()),
+                    next((f for f in files if wanted.lower() in f["name"].lower()),best))
+    return [best]+[f for f in files if f is not best]
 
 
 def fetch(entry, inspect, report, cancel):
@@ -917,7 +1002,7 @@ def fetch(entry, inspect, report, cancel):
 
 def download_model(entry, report, cancel):
     path, item = fetch(entry,lambda p,digest:inspect_local(p,report,cancel,digest),report,cancel)
-    return item._replace(path=str(path),name=Path(entry["name"]).stem)
+    return item._replace(path=str(path),name=Path(entry["name"]).stem,altered=item.altered or entry["altered"])
 
 
 def download_vision(entry, item, report, cancel):
@@ -2183,7 +2268,7 @@ class ModelManager:
         self.button(options,"Save limits",self.save,True)
         self.button(options,"Reset fields",self.reset_limits)
         self.tree=self.app.table(self.local,[("Model",212),("Format",80),("File",75),("Context",80),
-                                             ("Reply",65),("Input",65),("Images",62),("Default",68)])
+                                             ("Reply",65),("Input",65),("Images",62),("Default",68),("Notes",64)])
         self.tree.bind("<<TreeviewSelect>>",self.select)
         self.tree.bind("<Double-1>",lambda e:self.use() if not self.running else None)
 
@@ -2194,7 +2279,7 @@ class ModelManager:
             size = model_file_size(cfg)
             self.tree.insert("","end",iid=str(i),values=(cfg.name,cfg.architecture,size,
                              f"{cfg.context:,}",f"{cfg.reply:,}",f"{cfg.inputs:,}","Yes" if cfg.vision else "",
-                             "Yes" if cfg.name==self.library.default else ""))
+                             "Yes" if cfg.name==self.library.default else "","Altered" if cfg.altered else ""))
         pair = list(models)
         if name in models:
             pair.remove(name)
@@ -2221,7 +2306,8 @@ class ModelManager:
         self.item = list(self.library.models.values())[int(self.tree.selection()[0])]
         self.context.set(str(self.item.context))
         self.reply.set(str(self.item.reply))
-        self.location.set("File   " + self.item.path + ("\nVision file   " + self.item.vision if self.item.vision else ""))
+        self.location.set((ALTERED_NOTICE + "\n" if self.item.altered else "") + "File   " + self.item.path
+                          + ("\nVision file   " + self.item.vision if self.item.vision else ""))
         self.vision_button.configure(text="Remove vision file" if self.item.vision else "Add vision file")
 
     def configured(self):
@@ -2306,58 +2392,128 @@ class ModelManager:
                 self.start("vision",lambda:inspect_vision(path,item,self.report,self.cancel))
 
     def build_hub(self):
-        bar = self.row(self.hub)
-        self.text(bar,"Choose a public Hugging Face repository or type owner/name. Use trusted instruction-tuned GGUF models.")
-        self.repo = ttk.Combobox(bar,values=CATALOG,font=("Segoe UI",11))
-        self.repo.current(0)
-        self.button(bar,"List files",self.browse,True,"right")
+        self.wanted = ""
+        box = self.row(self.hub)
+        self.heading(box,"Tested with Relay")
+        cards = tk.Frame(box,bg=self.BG)
+        cards.pack(fill="x")
+        for i,model in enumerate(TESTED):
+            card = self.app.button(cards,f"{model.label}\nText and images   ·   {model.size/2**30:.1f} GiB",
+                                   lambda m=model:self.choose(m.repo))
+            card.configure(justify="left",anchor="w",padx=12,pady=6,font=("Segoe UI",10))
+            cards.columnconfigure(i,weight=1,uniform="card")
+            card.grid(row=0,column=i,sticky="ew",padx=(0 if i==0 else 8,0))
+            self.actions.append(card)
+        box = self.row(self.hub)
+        self.heading(box,"Add any other model")
+        self.text(box,"Paste a Hugging Face link, or type owner/name. Relay lists the files and picks one for you.")
+        bar = tk.Frame(box,bg=self.BG)
+        bar.pack(fill="x",pady=(4,0))
+        self.button(bar,"Find files",self.browse,True,"right")
         self.button(bar,"Model page",self.model_page,False,"right")
-        self.repo.pack(fill="x",expand=True,padx=(0,10),side="left")
+        self.repo = tk.StringVar()
+        self.link = tk.Entry(bar,textvariable=self.repo,font=("Segoe UI",11),bg="#403d44",fg="white",
+                             insertbackground="white",relief="flat",bd=7)
+        self.link.pack(fill="x",expand=True,padx=(0,10),side="left")
+        self.link.bind("<Return>",lambda e:self.browse())
+        self.link.bind("<<Paste>>",self.pasted)
         bar = self.row(self.hub,"bottom")
-        self.button(bar,"Download selected",self.download,True,"right")
-        self.remote_info = tk.StringVar(value="Single-file GGUF only. Review the source and its license before downloading.")
+        self.button(bar,"Download selected",self.download,True,"right").pack_configure(anchor="s")
+        self.remote_info = tk.StringVar(value="Review the source and its license before downloading.")
         self.with_images = tk.BooleanVar(value=True)
         self.image_choice = tk.Checkbutton(bar,variable=self.with_images,bg=self.BG,fg="white",activebackground=self.BG,
-                                           activeforeground="white",selectcolor="#4a464e",font=("Segoe UI",10))
+                                           activeforeground="white",selectcolor="#4a464e",font=("Segoe UI",10),
+                                           command=self.describe_file)
+        self.warning = tk.Label(bar,text=ALTERED_NOTICE,bg=self.BG,fg="#ffcf82",anchor="w",justify="left",
+                                font=("Segoe UI Semibold",10))
         self.text(bar,var=self.remote_info)
-        self.remote = self.app.table(self.hub,[("GGUF file",365),("Download",120),("VRAM at 4K*",125)])
+        self.remote = self.app.table(self.hub,[("GGUF file",365),("Download",110),("GPU memory*",170)])
         self.remote.bind("<<TreeviewSelect>>",self.describe_file)
 
+    def heading(self,parent,text):
+        tk.Label(parent,text=text,bg=self.BG,fg="white",anchor="w",font=("Segoe UI Semibold",12)).pack(fill="x",pady=(0,3))
+
+    def choose(self,repo):
+        self.repo.set(repo)
+        self.browse()
+
+    def pasted(self,event=None):
+        """A pasted link replaces what was in the box and is looked up straight away."""
+        try:
+            text = self.win.clipboard_get().strip()
+        except tk.TclError:
+            return
+        if len(text)<500 and re.match(r"(https?://)?(www\.)?(huggingface|hf)\.co/",text,re.I):
+            self.repo.set(text)
+            self.link.icursor("end")
+            self.browse()
+            return "break"
+
     def model_page(self):
-        repo = self.repo.get().strip()
-        if re.fullmatch(r"[\w-][\w.-]*/[\w-][\w.-]*",repo,re.ASCII):
-            os.startfile("https://huggingface.co/"+repo)
-        else:
-            self.status.set("Use owner/name for a public repository.")
+        try:
+            repo,_ = model_link(self.repo.get())
+        except ValueError as exc:
+            self.status.set(str(exc))
+            return
+        os.startfile("https://huggingface.co/"+repo)
 
     def browse(self):
-        repo = self.repo.get().strip()
+        if self.running:
+            return
+        # Clear the last list first, so a mistyped link cannot leave another model selected.
         self.files = []
         self.remote.delete(*self.remote.get_children())
+        self.image_choice.pack_forget()
+        self.warning.pack_forget()
+        self.remote_info.set("Review the source and its license before downloading.")
+        try:
+            repo,wanted = model_link(self.repo.get())
+        except ValueError as exc:
+            self.status.set(str(exc))
+            return
+        self.wanted = wanted
         self.remote_info.set("Looking up public weights and published checksums…")
-        self.start("list",lambda:hub_files(repo))
+        self.start("list",lambda:hub_files(repo,wanted))
+
+    def memory(self,item):
+        """Estimate GPU memory at 4,096 tokens, and say how that compares with this PC."""
+        extra = item.get("vision") if self.with_images.get() else None
+        gib = (item["size"]+(extra["size"] if extra else 0))/2**30+1.25
+        return gib, gpu_fit(gib,self.app.dashboard.stats[3])
 
     def describe_file(self,event=None):
-        if self.remote.selection():
-            item = self.files[int(self.remote.selection()[0])]
-            self.remote_info.set(f'{item["repo"]}   ·   SHA-256 {item["sha256"][:16]}…\n'
-                                 "*Rough estimate using file size plus 1.25 GiB for cache and runtime.")
-            if item.get("vision"):
-                self.image_choice.configure(text=f'Include image support ({item["vision"]["size"]/2**30:.2f} GiB more)')
-                self.image_choice.pack(anchor="w")
-            else:
-                self.image_choice.pack_forget()
+        for iid in self.remote.get_children():
+            gib,fit = self.memory(self.files[int(iid)])
+            self.remote.set(iid,"GPU memory*",f"~{gib:.1f} GiB"+(f"   ·   {fit}" if fit else ""))
+        if not self.remote.selection():
+            return
+        item = self.files[int(self.remote.selection()[0])]
+        tested = next((model for model in TESTED if model.repo==item["repo"]),None)
+        about = [item["repo"],f'SHA-256 {item["sha256"][:16]}…']
+        if tested and tested.sha256==item["sha256"]:
+            about.insert(1,"Tested with Relay")
+        note = "*Rough estimate at 4,096 tokens of context."
+        if self.memory(item)[1]=="Too big":
+            note += " Too big for your graphics card, so replies would be slow."
+        self.remote_info.set("   ·   ".join(about)+"\n"+note)
+        self.image_choice.pack_forget()
+        self.warning.pack_forget()
+        if item["altered"]:
+            self.warning.pack(anchor="w",pady=(2,0))
+        if item.get("vision"):
+            self.image_choice.configure(text=f'Include image support ({item["vision"]["size"]/2**30:.2f} GiB more)')
+            self.image_choice.pack(anchor="w")
 
     def download(self):
         if not self.remote.selection():
-            self.status.set("List files and select one to download.")
+            self.status.set("Choose a tested model or paste a link first.")
             return
         item=self.files[int(self.remote.selection()[0])]
         self.vision_entry=item.get("vision") if self.with_images.get() else None
         extra=self.vision_entry
         size=(item["size"]+(extra["size"] if extra else 0))/2**30
         if messagebox.askyesno("Download model",f'{item["repo"]}\n{item["name"]}\n'
-                +(f'{extra["name"]}\n' if extra else "")+
+                +(f'{extra["name"]}\n' if extra else "")+(f'\n{ALTERED_NOTICE}\n' if item["altered"] else "")+
                 f'\nDownload {size:.2f} GiB, verify it and add it to My models?\n'
                 "Use only models you trust and review the repository license.",parent=self.win):
             self.start("download",lambda:download_model(item,self.report,self.cancel))
@@ -2456,14 +2612,16 @@ class ModelManager:
         elif event=="error":
             self.status.set(data)
             if self.kind=="list":
-                self.remote_info.set("Check the repository name and your internet connection.")
+                self.remote_info.set("Check the link and your internet connection.")
         elif self.kind=="list":
             self.files=data
             for i,item in enumerate(data):
-                size=item["size"]/2**30
-                self.remote.insert("","end",iid=str(i),values=(item["name"],f"{size:.2f} GiB",f"~{size+1.25:.1f} GiB"))
+                self.remote.insert("","end",iid=str(i),values=(item["name"],f'{item["size"]/2**30:.2f} GiB',""))
             self.remote.selection_set("0")
-            self.status.set("Select a model file. Q4_K_M appears first when available.")
+            self.remote.see("0")
+            found = self.wanted.lower() in data[0]["name"].lower()
+            self.status.set(f'{data[0]["name"]} is selected. Choose Download selected, or pick another file.' if found
+                            else "Relay cannot use the linked file, so it selected another one from this page.")
         elif self.kind=="trial":
             self.status.set("Some tests failed. See each result." if self.failed else "Test complete. Both models released.")
         else:

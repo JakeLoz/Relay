@@ -17,7 +17,7 @@ Relay targets Windows 10 and 11 x64 with a Vulkan-capable GPU and driver. The in
 1. Download the installer and matching `.sha256` file above. Relay v0.1.1 is unsigned, so Windows may show an unknown publisher. [Verify the checksum](docs/windows-installer.md#verify-a-download) before opening the installer.
 2. Open setup. Review the install folder, shortcuts and system checks before selecting **Install**. The desktop shortcut is optional. If a required Visual C++ library is missing, setup asks before downloading Microsoft's verified x64 installer.
 3. Follow the live file list. Choose **Open the full setup log in Notepad** on the last page to inspect the details. Logs can contain personal Windows paths.
-4. Launch Relay from the Start menu. Select **Import GGUF** for a file you already have, or **Download** to browse public models. Model downloads are separate and can take several gigabytes.
+4. Launch Relay from the Start menu. Select **Import GGUF** for a file you already have, or **Download** to pick a tested model or paste a Hugging Face link. Model downloads are separate and can take several gigabytes.
 
 See the [installer guide](docs/windows-installer.md) for updates, uninstall behavior and build instructions.
 
@@ -60,7 +60,9 @@ Relay uses the pinned llama-cpp-python version for model inspection and token ac
 On first launch, Relay opens an empty model library. The screenshots show an example setup with three models.
 
 1. Select **Import GGUF** on the opening screen. Choose a trusted single-file text model with a supported embedded chat template. Relay reads the model in place, so keep the file at that path.
-2. You can also use **Download** to list files from a public Hugging Face repository. Check the model card, license and size before downloading. Relay checks the file against the published size and SHA-256 digest.
+2. You can also use **Download**. Choose one of the models tested with Relay, or paste the link of a public Hugging Face model with GGUF files. Relay suggests a file and estimates whether it fits your graphics card. Check the model card, license and size before downloading. Relay checks the file against the published size and SHA-256 digest, then confirms that it can run the model. Some newer models need a runtime Relay does not include yet.
+
+   "Tested" means that exact file answered text and image questions correctly in Relay. It does not mean the model is always right. Models labelled as uncensored, abliterated or similar are marked **Altered**, because they can also give unsafe advice. Relay can only recognize the ones that say so.
 3. Choose a context size and reply limit. For example, a 4,096-token context with a 1,024-token reply limit leaves 3,072 tokens for instructions, history and the new message. Reduce the context if you run out of memory.
 4. Select **Use in chat**. Choose **Set default** to start future chats with the same model.
 
@@ -70,7 +72,7 @@ The start screen shows file size, context and maximum reply tokens. Click a mode
 
 ## Ask about an image
 
-Image support needs two files: the model and the vision file published with it, usually named `mmproj`. The Download list includes Qwen3-VL 4B and 8B.
+Image support needs two files: the model and the vision file published with it, usually named `mmproj`. All three models listed under **Tested with Relay** can read images.
 
 1. In **Models → Download**, list the files for a vision model and keep **Include image support** checked. For a model you already have, select it in **My models** and choose **Add vision file**. Relay checks that the two files match.
 2. Select **Attach**, or copy a screenshot and press **Ctrl+V** in the prompt box. PNG, JPEG, BMP, GIF and TIFF files work, up to 32 MiB each. An animated GIF uses its first frame. You can attach up to four files to a message.
