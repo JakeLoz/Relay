@@ -568,6 +568,10 @@ def relevant_passages(text, question):
     return sorted(chunks, key=lambda x: (-x[0],x[1]))
 
 
+class OutOfRoom(ValueError):
+    """The request does not fit the model's context. A longer one could help."""
+
+
 def request_text(llm, key, question, memory):
     if memory.get("journal"):
         return journal_pack(llm,key,question,memory)
@@ -591,7 +595,7 @@ def request_text(llm, key, question, memory):
         header = f'\n\nDocument {i+1} · {item["name"]}\n'
         allowance = budget // (len(files)-i) - count(header)
         if allowance < 75:
-            raise ValueError("Shorten the message or attach fewer files so the excerpts fit.")
+            raise OutOfRoom("Shorten the message or attach fewer files so the excerpts fit.")
         text = item["text"]
         if len(text) > allowance*8 or count(text) > allowance:
             partial.append(item["name"])
@@ -1120,6 +1124,34 @@ def gpu_fit(gib, total):
     return "Fits" if gib <= total - .75 else "Tight fit" if gib <= total else "Too big"
 
 
+def higher_limits(item, room, grow=False):
+    """Return a longer context and reply limit that `room` allows, or None. `room` is the spare graphics memory in bytes.
+
+    `grow` asks for more context, because a longer reply alone would leave less space for the chat."""
+    for context in sorted({16384, 8192, item.context}, reverse=True):
+        # Measured growth was up to 1.2 times the size of the cache alone.
+        extra = (context-item.context)*item.cache_bytes*1.25
+        if not item.context + grow <= context <= item.native or extra > max(0, room):
+            continue
+        # A quarter of the context, like the default, unless this model already gives replies a larger share.
+        reply = max(min(context//4, 4096), item.reply*context//item.context)
+        if (context, reply) != (item.context, item.reply):
+            return context, reply
+        return None
+
+
+def spare_memory(llm, key):
+    """Return the runtime's free graphics memory, and how much of it to keep. None without a graphics card."""
+    try:
+        device, free = images.graphics_card()
+        keep = images.GPU_ROOM
+        if key.vision and not (llm.vision and llm.vision.gpu):
+            keep += Path(key.vision).stat().st_size  # It loads with the first image.
+        return (free, keep) if device else None
+    except (AttributeError, OSError):
+        return None
+
+
 def hub_open(url):
     import urllib.request
     class HubRedirect(urllib.request.HTTPRedirectHandler):
@@ -1486,6 +1518,7 @@ class Engine:
         self.output = queue.Queue()
         self.stop = threading.Event()
         self.leaving = threading.Event()
+        self.idle_since = time.monotonic()  # None while a model is in memory.
         self.latest_preview = None
         self.thread = threading.Thread(target=self.work)
         self.thread.start()
@@ -1604,16 +1637,16 @@ class Engine:
             question, system, references = request_text(llm, fit, question, memory)
         except ValueError:
             if partial:
-                raise ValueError(NO_ROOM) from None
+                raise OutOfRoom(NO_ROOM) from None
             raise
         if references and not partial:
             details.update(references)
             self.output.put(("details", references))
         if len(encode_chat(llm, key, [], question, "", system, pictures)) > budget:
             if partial:
-                raise ValueError(NO_ROOM)
+                raise OutOfRoom(NO_ROOM)
             what = "Remove an image, shorten the message" if pictures else "Shorten the message or instructions"
-            raise ValueError(f"{what} to fit {budget:,} input tokens, or adjust Models.")
+            raise OutOfRoom(f"{what} to fit {budget:,} input tokens, or adjust Models.")
         covered, summary = memory["covered"], memory["text"]
         recent = prior[covered:]
         if recent and len(encode_chat(llm, key, recent, question, summary, system, pictures)) > budget:
@@ -1676,12 +1709,15 @@ class Engine:
                 release(llm)
                 release(vocab)
                 llm = active = vocab = vocab_key = None
+                self.idle_since = time.monotonic()
                 if job is None:
                     return
                 if job[0] == "trial":
+                    self.idle_since = None
                     try:
                         self.trial(*job[1:])
                     finally:
+                        self.idle_since = time.monotonic()
                         job[3].put(("ok",None))
                 continue
             if job[0] == "preview":
@@ -1716,7 +1752,7 @@ class Engine:
                 continue
             key, cid, prior, question, start, memory = job
             record = dict(state="complete", usage={}, ids={})
-            details, error = {}, ""
+            details, error, grow = {}, "", False
             try:
                 release(vocab)
                 vocab = vocab_key = None
@@ -1724,6 +1760,7 @@ class Engine:
                     release(llm)
                     llm = None
                 if llm is None:
+                    self.idle_since = None
                     llm = load_model(key, self.stop, lambda phase: self.output.put(("phase", phase)))
                     self.output.put(("phase", "Preparing"))
                 elif active != (key, cid):
@@ -1742,11 +1779,16 @@ class Engine:
             except Exception as exc:
                 record["state"] = "error"
                 error = str(exc) or "Could not load the model. Try the smaller model."
+                grow = isinstance(exc, OutOfRoom)
                 if llm and llm.lost:
                     release(llm)
                     llm = None  # The next message loads it again.
                 if details:
                     self.output.put(("details", details))
+            if llm is None:
+                self.idle_since = time.monotonic()
+            elif grow or record["state"] == "limit":
+                self.output.put(("room", (spare_memory(llm, key), grow)))
             u, first = record["usage"], record.get("first")
             u["elapsed_ms"] = round((time.perf_counter() - start) * 1000, 3)
             u["first_text_ms"] = round((first - start) * 1000, 3) if first else None
@@ -2921,7 +2963,12 @@ class ModelManager:
         self.budget_text = self.text(body,color=ACCENT,bold=True)
         self.estimate = tk.StringVar()
         self.estimate_label = self.text(body,var=self.estimate,wrap=True)
-        options = tk.Frame(body,bg=self.PANEL)
+        self.higher = None
+        self.higher_row = tk.Frame(body,bg=self.PANEL)
+        self.higher_text = tk.Label(self.higher_row,fg=self.GREEN,bg=self.PANEL,font=(UI,10),anchor="w")
+        self.higher_text.pack(side="left",padx=(0,8))
+        self.button(self.higher_row,"Use these",self.use_higher)
+        self.limit_buttons = options = tk.Frame(body,bg=self.PANEL)
         options.pack(fill="x",pady=(8,0))
         self.save_limits = self.button(options,"Save limits",self.save)
         self.button(options,"Reset fields",self.reset_limits)
@@ -3057,8 +3104,25 @@ class ModelManager:
         self.budget.create_rectangle(0,0,cut,6,width=0,fill=ACCENT)
         self.budget.create_rectangle(cut+2,0,w,6,width=0,fill=self.GREEN)
 
+    def use_higher(self):
+        if self.higher:
+            context, reply = self.higher
+            self.context.set(str(context))
+            self.reply.set(str(reply))
+            self.status.set("Select Save limits to keep these values.")
+
+    def offer(self,limits):
+        """Show higher limits that fit this card, or nothing."""
+        self.higher = limits
+        if limits:
+            self.higher_text.configure(text=f"Room for {limits[0]:,} context, {limits[1]:,} reply")
+            self.higher_row.pack(fill="x",before=self.limit_buttons)
+        else:
+            self.higher_row.pack_forget()
+
     def describe(self,*args):
         self.draw_budget()
+        self.offer(None)
         try:
             cfg = self.configured()
             self.budget_text.configure(text=f"{cfg.inputs:,} input   +   {cfg.reply:,} reply   =   {cfg.context:,} tokens")
@@ -3070,6 +3134,10 @@ class ModelManager:
             self.estimate_label.configure(fg=self.AMBER if tight else QUIET)
             self.estimate.set(f"~{gib:.1f} GiB VRAM   ·   " + ("May exceed VRAM" if tight
                               else f"{cfg.native:,} native context"))
+            if total:
+                # The estimate already allows for the driver and for reading images.
+                room = (total - (self.app.others or 0) - gib)*2**30 - images.GPU_ROOM
+                self.offer(higher_limits(cfg, room) if room > 0 else None)
         except ValueError as exc:
             self.budget_text.configure(text="")
             self.estimate_label.configure(fg=self.RED)
@@ -3558,6 +3626,8 @@ class ModelManager:
             self.card_total = self.app.dashboard.stats[3]
             for show_fit in self.card_fits:
                 show_fit()
+            if self.item:
+                self.describe()
         if self.running and self.kind not in ("download","image"):
             self.progress.place(relx=(time.monotonic()*.6)%1.2-.2,relwidth=.2,relheight=1)
         while not self.events.empty():
@@ -4487,6 +4557,8 @@ class Chat:
         self.redraw = False
         self.more = None
         self.earlier_calls = []
+        self.room = None
+        self.others = None  # GiB that other apps use, read while Relay has no model in memory.
         self.summary = tk.StringVar()
         self.started = 0
         self.checkpoint = 0
@@ -5164,6 +5236,7 @@ class Chat:
 
     def switch_model(self, name):
         self.release_model()
+        self.drop_offer()  # It was worked out for the model that just answered.
         self.choices.configure(values=list(self.library.models))
         self.choices.set(name)
         self.update_selection()
@@ -5511,6 +5584,7 @@ class Chat:
         self.audit.configure(state="disabled" if self.busy else "normal")
 
     def show_question(self, text, turn):
+        self.drop_offer()
         if self.log.compare("end-1c", ">", "1.0"):
             self.append("\n")
         self.log.mark_set(f'journal_{turn["id"]}',"end-1c")
@@ -5679,6 +5753,53 @@ class Chat:
         if self.more and self.more.winfo_exists():
             self.more.destroy()
         self.more = None
+
+    def offer_limits(self):
+        """After a reply runs out of room, offer higher limits if the graphics card can hold them."""
+        spare, grow = self.room
+        self.room = None
+        if not spare:
+            return
+        free, keep = spare
+        _, _, used, total = self.dashboard.stats
+        if total:
+            # The runtime counts only its own use. The card's counter includes other apps, but can miss
+            # memory the runtime has reserved and not touched yet. Believe the lower figure.
+            free = min(free - (self.others or 0)*2**30, (total-used)*2**30)
+        limits = higher_limits(self.model, free-keep, grow)
+        if not limits:
+            return
+        context, reply = limits
+        bar = tk.Frame(self.log, bg=self.log.cget("bg"))
+        what = f"{context:,} tokens of context" if grow else f"replies up to {reply:,} tokens"
+        tk.Label(bar, text=f"Your GPU has room for {what}.", bg=bar["bg"], fg=QUIET, font=(UI,10), padx=5).pack(side="left")
+        button = self.small_button(bar, "Raise limits", lambda: self.raise_limits(limits))
+        button.configure(fg=ACCENT, activeforeground=ACCENT)
+        button.pack(side="left")
+        self.log.configure(state="normal")
+        self.log.insert("end", "\n", ("offer",))
+        self.log.window_create("end-1c", window=bar, pady=3)
+        for tag in ("offer", "actions"):
+            self.log.tag_add(tag, "end-2c")
+        self.log.configure(state="disabled")
+
+    def drop_offer(self):
+        span = self.log.tag_ranges("offer")
+        if span:
+            self.log.configure(state="normal")
+            self.log.delete(span[0], span[-1])
+            self.log.configure(state="disabled")
+
+    def raise_limits(self, limits):
+        if self.busy or self.reading or self.model is NO_MODEL:
+            return
+        try:
+            self.library.save(self.model.limits(*limits))
+        except (ValueError, sqlite3.Error) as exc:
+            self.status.set(str(exc))
+            return
+        self.switch_model(self.model.name)
+        self.status.set("Limits raised. Your next message reloads the model.")
 
     def continue_reply(self, turn):
         """Keep writing a reply that was cut short, in the same message."""
@@ -5965,7 +6086,7 @@ class Chat:
         self.engine.latest_preview = None
         self.status.set("Preparing reply…")
         self.checkpoint = self.started
-        self.asked_to_stop = None
+        self.asked_to_stop = self.room = None
         self.engine.stop.clear()
         self.engine.jobs.put((self.model,self.current["id"],prior,text,self.started,memory))
 
@@ -5988,7 +6109,7 @@ class Chat:
 
     def poll(self):
         self.poll_id = None
-        for step in (self.updates.poll, self.dashboard.update, self.take_import, self.take_reply, self.finish_closing):
+        for step in (self.updates.poll, self.dashboard.update, self.note_others, self.take_import, self.take_reply, self.finish_closing):
             try:
                 if step():
                     return
@@ -5998,6 +6119,12 @@ class Chat:
             if self.closed:
                 return
         self.poll_id = self.root.after(32 if self.busy else 75, self.poll)
+
+    def note_others(self):
+        # Readings lag by a second, so wait until one cannot include a model Relay just unloaded.
+        idle, used = self.engine.idle_since, self.dashboard.stats[2]
+        if used is not None and idle is not None and time.monotonic() - idle > 2:
+            self.others = max(0, used - .25)  # The driver always holds a little, and the runtime allows for that.
 
     def take_import(self):
         if self.reading and not self.imports.empty():
@@ -6046,6 +6173,8 @@ class Chat:
             self.phase = data
             if data == "Summarizing":
                 self.meter_text.set("Summarizing earlier messages…")
+        elif event == "room":
+            self.room = data
         elif event == "details":
             turn = self.turns[-1]
             if "calls" in data:
@@ -6084,6 +6213,8 @@ class Chat:
         self.rendering_history=not follow
         try:
             self.show_stats(self.turns[-1])
+            if self.room:
+                self.offer_limits()
         finally:
             self.rendering_history=False
         if follow:

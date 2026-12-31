@@ -33,7 +33,7 @@ When the next input exceeds the model's input budget, the app summarizes older e
 
 In **Usage → This chat · Calls**, find the matching turn ID. The **Call** column distinguishes numbered summary calls from the reply. Each summary call is capped at 256 tokens or the model's reply limit, whichever is lower. Conversation totals include every measured call. The numbers under an individual response cover its reply call only, or its newest part if you continued it. An earlier summary used as context contributes input tokens each time it is sent.
 
-**Continue** appears under the last reply when it reached its limit or you stopped it. The new text joins the same message. Each part is a separate call with its own counts and limits. Earlier parts appear as **reply 1**, **reply 2** and so on, and **reply** is always the newest. The text already written counts as input, so a long reply can run out of room. Raise **Context** in **Models** to continue it further.
+**Continue** appears under the last reply when it reached its limit or you stopped it. The new text joins the same message. Each part is a separate call with its own counts and limits. Earlier parts appear as **reply 1**, **reply 2** and so on, and **reply** is always the newest. The text already written counts as input, so a long reply can run out of room. Choose **Raise limits** if Relay offers it, or raise **Context** in **Models**, to continue it further. Each call keeps the limits it ran with.
 
 **Edit message** and **Regenerate** each start a new chat with the eligible preceding exchanges. The old conversation stays in History. Copied messages appear as “From original conversation” and do not duplicate old usage records. Deleting one branch leaves the others intact.
 

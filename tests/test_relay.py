@@ -837,8 +837,8 @@ class DesktopWorkflowTests(DesktopCase):
         self.assertEqual(self.root.grab_current(), owner)
 
 
-class ContinueTests(DesktopCase):
-    """Continue a reply that was cut short. The model's side is played by the test."""
+class ReplyCase(DesktopCase):
+    """The model's side of a reply is played by the test."""
 
     def setUp(self):
         super().setUp()
@@ -849,11 +849,13 @@ class ContinueTests(DesktopCase):
         self.app.engine.thread.join(10)
         self.app.engine.jobs = queue.Queue()
 
-    def finish(self, text, state="complete", error="", count=8):
+    def finish(self, text, state="complete", error="", count=8, room=None):
         """Answer the waiting job, and return what the model was asked."""
         job = self.app.engine.jobs.get_nowait()
         if text:
             self.app.engine.output.put(("text", text))
+        if room:
+            self.app.engine.output.put(("room", room))
         usage = dict(prompt_tokens=count, output_tokens=2, total_tokens=count + 2) if not error else {}
         self.app.engine.output.put(("finish", (state, error, usage, {})))
         self.app.take_reply()
@@ -872,6 +874,8 @@ class ContinueTests(DesktopCase):
     def saved(self):
         return self.history.load(self.app.current["id"])[-1]
 
+
+class ContinueTests(ReplyCase):
     def test_new_text_joins_the_same_message(self):
         turn = self.cut_off("```python\nfor n in x:\n")
         self.app.more.invoke()
@@ -960,6 +964,143 @@ class ContinueTests(DesktopCase):
         self.assertTrue(warned.called)
         self.assertFalse(self.app.busy)
         self.assertEqual(self.saved()["answer"], "Other")
+
+
+class LimitTests(ReplyCase):
+    """Offer higher limits only when the graphics card can hold them."""
+    ROOM = ((4 * 2**30, 2**29), False)
+
+    def setUp(self):
+        super().setUp()
+        item = self.app.library.add(sample_model()._replace(name="Long", sha256="c" * 64, native=262144, cache_bytes=32768))
+        self.app.refresh_choices()
+        self.app.switch_model(item.name)
+        self.app.engine.jobs = queue.Queue()
+        self.app.dashboard.stats = ("Card", 0, 3.0, 8.0)
+
+    def cut(self, room=ROOM, state="limit", error=""):
+        self.app.input.insert("1.0", "Count")
+        self.app.send()
+        self.finish("" if error else "One, two,", state, error, room=room)
+
+    def offer(self):
+        """Return the text and the button on screen, if any."""
+        bars = [w.winfo_children() for w in self.app.log.winfo_children() if w.winfo_class() == "Frame"]
+        found = [bar for bar in bars if bar and bar[-1]["text"] == "Raise limits"]
+        self.assertLessEqual(len(found), 1)
+        self.assertEqual(bool(found), bool(self.app.log.tag_ranges("offer")))
+        return (found[0][0]["text"], found[0][1]) if found else (None, None)
+
+    def test_limits_that_fit(self):
+        item = sample_model()._replace(native=262144, cache_bytes=32768)
+        gib = 2**30
+        for context, reply, room, grow, expected in (
+                (4096, 1024, 4 * gib, False, (16384, 4096)),
+                (4096, 1024, .3 * gib, False, (8192, 2048)),
+                (4096, 1024, .1 * gib, False, None),
+                (4096, 1024, -gib, False, None),
+                (4096, 128, 0, False, (4096, 1024)),        # A longer reply needs no extra memory.
+                (4096, 128, 0, True, None),                 # But it would not make room for a longer chat.
+                (4096, 2048, 4 * gib, False, (16384, 8192)),  # Keep a larger share for replies.
+                (16384, 1024, 0, False, (16384, 4096)),
+                (16384, 4096, 9 * gib, False, None),
+                (16384, 1024, 9 * gib, True, None),
+                (32768, 1024, 0, False, (32768, 4096)),
+                (6000, 1500, 4 * gib, True, (16384, 4096)),
+                (1024, 256, 4 * gib, False, (16384, 4096))):
+            with self.subTest(context=context, reply=reply, room=room, grow=grow):
+                limits = relay.higher_limits(item.limits(context, reply), room, grow)
+                self.assertEqual(limits, expected)
+                if limits:
+                    item.limits(*limits)
+        # Never beyond what the model was made for.
+        self.assertEqual(relay.higher_limits(item._replace(native=8192), 4 * gib), (8192, 2048))
+        self.assertIsNone(relay.higher_limits(item._replace(native=4096), 4 * gib))
+
+    def test_raise_then_continue(self):
+        self.cut()
+        text, button = self.offer()
+        self.assertIn("4,096 tokens", text)
+        button.invoke()
+        self.assertEqual((self.app.model.context, self.app.model.reply), (16384, 4096))
+        self.assertEqual(self.app.engine.jobs.get_nowait(), ("unload",))
+        self.assertEqual(self.offer(), (None, None))
+        self.app.more.invoke()
+        job = self.finish(" three.")
+        self.assertEqual((job[0].context, job[0].reply), (16384, 4096))
+        self.assertEqual((self.saved()["answer"], self.offer()), ("One, two, three.", (None, None)))
+        before = self.shown()
+        self.app.open_chat(self.history.recent()[0])
+        self.assertEqual(self.shown(), before)
+
+    def test_no_offer_without_room(self):
+        spare = self.ROOM[0]
+        for name, room, stats, others in (
+                ("no card", (None, False), ("Card", 0, 3.0, 8.0), 0),
+                ("the runtime is nearly full", ((2**29, 2**29), False), ("Card", 0, 3.0, 8.0), 0),
+                ("another app used it before", (spare, False), ("Card", 0, 3.0, 8.0), 3.5),
+                ("another app started since", (spare, False), ("Card", 0, 7.4, 8.0), 0)):
+            with self.subTest(name):
+                self.app.dashboard.stats, self.app.others = stats, others
+                self.cut(room)
+                self.assertEqual(self.offer(), (None, None))
+        # Cards without a counter still have the runtime's own figure.
+        self.app.dashboard.stats, self.app.others = ("GPU metrics unavailable", None, None, None), None
+        self.cut()
+        self.assertIn("4,096", self.offer()[0])
+
+    def test_a_message_that_does_not_fit_offers_context(self):
+        self.cut((self.ROOM[0], True), "error", "Shorten the message")
+        self.assertIn("16,384 tokens of context", self.offer()[0])
+
+    def test_the_offer_belongs_to_the_last_reply(self):
+        self.cut()
+        before = self.shown()
+        self.app.input.insert("1.0", "Next")
+        self.app.send()
+        self.assertEqual(self.offer(), (None, None))
+        self.assertNotIn("\n\n\n\n", self.shown())
+        self.finish("Fine.")
+        self.cut()
+        self.assertTrue(self.offer()[1])
+        self.app.switch_model(next(iter(self.app.library.models)))
+        self.assertEqual(self.offer(), (None, None))
+        self.assertLess(len(before), len(self.shown()))
+
+    def test_readings_count_as_other_apps_only_after_a_model_has_left(self):
+        for idle, expected in ((None, None), (time.monotonic(), None), (time.monotonic() - 5, 2.75)):
+            self.app.others, self.app.engine.idle_since = None, idle
+            self.app.note_others()
+            self.assertEqual(self.app.others, expected)
+
+    def test_models_window_offers_the_same_limits(self):
+        weights = Path(self.enterContext(tempfile.TemporaryDirectory())) / "long.gguf"
+        weights.write_bytes(b"GGUF" + bytes(2048))
+        self.app.library.save(self.app.model._replace(path=str(weights)))
+        self.app.dashboard.stats = ("Reading GPU…", None, None, None)
+        self.app.show_models()
+        window = self.app.manager
+        window.win.attributes("-alpha", 0)
+        self.root.update()
+        self.assertFalse(window.higher_row.winfo_ismapped())
+        # The first card reading can arrive after the window opens.
+        self.app.dashboard.stats = ("Card", 0, 0.0, 8.0)
+        window.take_events()
+        self.root.update()
+        self.assertTrue(window.higher_row.winfo_ismapped())
+        window.use_higher()
+        self.root.update()
+        self.assertEqual((window.context.get(), window.reply.get()), ("16384", "4096"))
+        self.assertFalse(window.higher_row.winfo_ismapped())
+        self.assertEqual(self.app.model.context, 4096)
+        window.reset_limits()
+        self.assertEqual(window.higher, (16384, 4096))
+        self.app.others = 7
+        window.describe()
+        self.assertIsNone(window.higher)
+        window.context.set("12")
+        self.assertIsNone(window.higher)
+        window.close()
 
 
 class RecoveryTests(unittest.TestCase):

@@ -66,10 +66,12 @@ On first launch, Relay opens an empty model library. The screenshots show an exa
 
 ![Relay’s Download tab lists four tested vision models (Qwen3.5 4B, Qwen3-VL 8B, Gemma 4 E4B, and Qwen3.5 9B) with download sizes including image support and GPU memory fit estimates.](docs/screenshots/download-models.webp)
 
-3. In **My models**, choose a model and adjust **Context** and **Max reply**. The bar shows how many tokens remain for input as you type. A 4,096-token context with a 1,024-token reply limit leaves 3,072 tokens for instructions, history and the new message. Reduce the context if you run out of memory.
+3. In **My models**, choose a model and adjust **Context** and **Max reply**. The bar shows how many tokens remain for input as you type. A 4,096-token context with a 1,024-token reply limit leaves 3,072 tokens for instructions, history and the new message. Reduce the context if you run out of memory. If your graphics card has room for more, Relay shows higher limits here. **Use these** fills them in.
 4. Choose **Set default** if you want to start future chats with this model. **Use in chat** saves your limits and switches to the model. **Save limits** keeps the current chat on its existing model.
 
-If a reply stops at the limit, or you stop it, choose **Continue** under it. The new text joins the same message. If you close Relay during a reply, it saves the text that has arrived.
+If a reply stops at the limit, or you stop it, choose **Continue** under it. The new text joins the same message. When the graphics card has room, **Raise limits** also appears. It raises this model's context and reply limits, up to a 16,384-token context. Long chats then take longer to read before each reply. On NVIDIA cards, Relay also counts the memory other apps are using.
+
+If you close Relay during a reply, it saves the text that has arrived.
 
 On the start screen, click a model row to select it, then type in the prompt box. Open **Models** with **Ctrl+M** and press **Ctrl+F** to search your library by name or architecture. To pick up where you left off, choose **Resume last chat** (**Ctrl+R**) or open **History** (**Ctrl+H**).
 

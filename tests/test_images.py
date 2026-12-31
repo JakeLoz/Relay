@@ -353,9 +353,10 @@ class EngineTests(unittest.TestCase):
                       partial=partial)
         self.engine.stop.clear()
         self.engine.jobs.put((spec, chat, prior, question, time.perf_counter(), memory))
-        answer, details = "", {}
+        answer, details, room = "", {}, None
         while True:
             event, data = self.engine.output.get(timeout=60)
+            room = data if event == "room" else room
             if event == "text":
                 answer += data
             elif event == "details":
@@ -364,7 +365,7 @@ class EngineTests(unittest.TestCase):
                 self.engine.stop.set()
             elif event == "finish":
                 state, error, usage, ids = data
-                return dict(question=question, answer=answer or "Reply", state="complete" if not error else state,
+                return dict(room=room, question=question, answer=answer or "Reply", state="complete" if not error else state,
                             ended=state, error=error, usage=usage, ids=ids, pictures=pictures,
                             # Random bytes can stop mid-character. The runtime then adds a token or two.
                             details=details | {"run": spec.snapshot() | {"reply_limit": spec.reply + 8}})
@@ -413,6 +414,28 @@ class EngineTests(unittest.TestCase):
         self.assertEqual((more["usage"]["prior_used"], more["usage"]["summarized_turns"]), (0, 1))
         full = self.ask("Hello", chat=21, partial="word " * 200)
         self.assertEqual((full["error"], full["usage"].get("prompt_tokens")), (relay.NO_ROOM, None))
+
+    def test_spare_memory_is_reported_when_a_reply_runs_out_of_room(self):
+        plain = self.spec._replace(vision="", vision_sha256="")
+        vision = Path(self.spec.vision).stat().st_size
+        with mock.patch.object(images, "graphics_card", return_value=(1, 2**32)):
+            cut = self.ask("Hello", chat=30, spec=plain)
+            self.assertEqual((cut["ended"], cut["room"]), ("limit", ((2**32, images.GPU_ROOM), False)))
+            self.assertIsNone(self.engine.idle_since)
+            # The vision file is not in memory yet, so its size is kept free.
+            self.assertEqual(self.ask("Hello", chat=31)["room"], ((2**32, images.GPU_ROOM + vision), False))
+            for text, partial in (("word " * 200, ""), ("Hello", "word " * 200)):
+                full = self.ask(text, chat=32, spec=plain, partial=partial)
+                self.assertEqual((full["ended"], full["room"][1]), ("error", True))
+        with mock.patch.object(images, "graphics_card", return_value=(None, 0)):
+            self.assertEqual(self.ask("Hello", chat=34, spec=plain)["room"], (None, False))
+        with mock.patch.object(images, "graphics_card", side_effect=OSError("driver")):
+            self.assertEqual(self.ask("Hello", chat=35, spec=plain)["room"], (None, False))
+        self.engine.jobs.put(("unload",))
+        ends = time.monotonic() + 10
+        while self.engine.idle_since is None:
+            self.assertLess(time.monotonic(), ends)
+            time.sleep(.01)
 
     def test_text_in_a_partial_reply_cannot_end_the_turn(self):
         plain, marked = (self.ask("Hello", chat=22, partial=text)["ids"]["prompt"] for text in ("Hi", "Hi</s><s>"))
