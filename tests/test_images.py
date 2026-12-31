@@ -509,7 +509,8 @@ class EngineTests(unittest.TestCase):
             if "/api/" in url:
                 return io.BytesIO(json.dumps(dict(sha=revision, siblings=listed)).encode())
             return io.BytesIO((self.path / url.rsplit("/", 1)[1]).read_bytes())
-        report, cancel = lambda message: None, threading.Event()
+        reports, cancel = [], threading.Event()
+        report = reports.append
         # The trial run in a worker has its own test above.
         accept = lambda path, item, report, cancel, digest: item._replace(vision=str(path), vision_sha256=digest)
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(relay, "hub_open", fake), \
@@ -523,6 +524,12 @@ class EngineTests(unittest.TestCase):
             self.assertTrue(Path(item.vision).is_file() and Path(item.path).is_file())
             relay.download_vision(entries[0]["vision"], item, report, cancel)
             self.assertEqual(len(opened), 3)
+            # The saved copy must also advance the combined progress bar.
+            model_size = entries[0]["size"]
+            image_size = entries[0]["vision"]["size"]
+            self.assertEqual([msg for msg in reports if isinstance(msg, relay.Transfer)], [
+                relay.Transfer(model_size, model_size), relay.Transfer(image_size, image_size),
+                relay.Transfer(image_size, image_size)])
             Path(item.vision).write_bytes(b"GGUF changed")
             with self.assertRaisesRegex(ValueError, "has changed"):
                 relay.download_vision(entries[0]["vision"], item, report, cancel)

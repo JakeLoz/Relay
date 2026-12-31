@@ -60,13 +60,13 @@ Relay uses the pinned llama-cpp-python version for model inspection and token ac
 On first launch, Relay opens an empty model library. The screenshots show an example setup with three models.
 
 1. Select **Import GGUF** on the opening screen. Choose a trusted single-file text model with a supported embedded chat template. Relay reads the model in place, so keep the file at that path.
-2. You can also use **Download**. Choose one of the models tested with Relay, or paste the link of a public Hugging Face model with GGUF files. Relay suggests a file and estimates whether it fits your graphics card. Check the model card, license and size before downloading. Relay checks the file against the published size and SHA-256 digest, and confirms that it can run the model before the full download starts. Some newer models need a runtime Relay does not include yet.
+2. You can also use **Download**. Choose **View files** on a model tested with Relay, or paste a public Hugging Face link. Select a GGUF file to see the total download size and estimated GPU memory at a 4,096-token context. Both estimates update when you toggle **Include image support**. Review the model page and license, then select **Download selected**. Relay checks compatibility before asking for confirmation and verifies the published size and SHA-256 digest of each downloaded file.
 
    "Tested" means that exact file answered text and image questions correctly in Relay. It does not mean the model is always right. Models labelled as uncensored, abliterated or similar are marked **Altered**, because they can also give unsafe advice. Relay can only recognize the ones that say so.
-3. Choose a context size and reply limit. For example, a 4,096-token context with a 1,024-token reply limit leaves 3,072 tokens for instructions, history and the new message. Reduce the context if you run out of memory.
-4. Select **Use in chat**. Choose **Set default** to start future chats with the same model.
+3. In **My models**, choose a model and adjust **Context** and **Max reply**. The bar shows how many tokens remain for input as you type. A 4,096-token context with a 1,024-token reply limit leaves 3,072 tokens for instructions, history and the new message. Reduce the context if you run out of memory.
+4. Choose **Set default** if you want to start future chats with this model. **Use in chat** saves your limits and switches to the model. **Save limits** keeps the current chat on its existing model.
 
-The start screen shows file size, context and maximum reply tokens. Click a model row to select it, then type in the prompt box. Open **Models** with **Ctrl+M** to edit limits or manage the full library. To pick up where you left off, choose **Resume last chat** (**Ctrl+R**) or open **History** (**Ctrl+H**).
+On the start screen, click a model row to select it, then type in the prompt box. Open **Models** with **Ctrl+M** and press **Ctrl+F** to search your library by name or architecture. To pick up where you left off, choose **Resume last chat** (**Ctrl+R**) or open **History** (**Ctrl+H**).
 
 ![Context settings for Qwen3.5 4B show 4,096 tokens split into 3,072 for input and 1,024 for the reply.](docs/screenshots/context-settings.webp)
 
@@ -74,7 +74,7 @@ The start screen shows file size, context and maximum reply tokens. Click a mode
 
 Image support needs two files: the model and the vision file published with it, usually named `mmproj`. Every model listed under **Tested with Relay** can read images.
 
-1. In **Models → Download**, list the files for a vision model and keep **Include image support** checked. For a model you already have, select it in **My models** and choose **Add vision file**. Relay checks that the two files match.
+1. In **Models → Download**, list the files for a vision model and keep **Include image support** checked. The progress bar covers both files. If you cancel during the second file, the text model stays in **My models**. To add image support later, select that model and choose **Add vision file**. Relay checks that the two files match.
 2. Select **Attach**, or copy a screenshot and press **Ctrl+V** in the prompt box. PNG, JPEG, BMP, GIF and TIFF files work, up to 32 MiB each. An animated GIF uses its first frame. You can attach up to four files to a message.
 3. Send your question. Images stay in the chat, so you can ask follow-ups without attaching them again.
 

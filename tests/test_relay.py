@@ -326,6 +326,131 @@ class DownloadWindowTests(unittest.TestCase):
             self.assertEqual(window.tree.set(row, "Notes"), "Altered" if altered else "")
             self.assertEqual(relay.ALTERED_NOTICE in window.location.get(), altered)
 
+    def test_search_edit_and_save_model_limits(self):
+        w = self.window
+        first = w.library.add(sample_model()._replace(name="Alpha"))
+        second = w.library.add(sample_model()._replace(name="Beta", sha256="b" * 64,
+                                                        architecture="other", path=relay.__file__))
+        w.refresh(first.name)
+        w.tabs.select(w.local)
+        w.query.set("OTHER")
+        self.root.update()
+        self.assertEqual(len(w.tree.get_children()), 1)
+        self.assertEqual(w.item, second)
+        w.context.set("2048")
+        w.reply.set("512")
+        w.query.set("bet")
+        self.root.update()
+        self.assertIn("1,536 input", w.budget_text.cget("text"))
+        self.assertTrue(w.save(default=True))
+        self.assertEqual(w.library.default, second.name)
+        self.assertEqual(w.library.models[second.name], second.limits(2048, 512))
+        self.assertEqual(w.library.models[first.name], first)
+        self.assertEqual(w.query.get(), "bet")
+        w.query.set("does not exist")
+        self.root.update()
+        self.assertIsNone(w.item)
+        self.assertFalse(w.detail.winfo_ismapped())
+        self.assertEqual(w.hide_button.cget("state"), "disabled")
+        w.query.set("")
+        self.assertEqual(w.item.name, second.name)
+
+    def test_small_library_keeps_warning_and_limits_visible(self):
+        w = self.window
+        model = w.library.add(sample_model()._replace(name="Long-name-" * 6, altered=True))
+        w.refresh(model.name)
+        w.tabs.select(w.local)
+        w.win.geometry("740x535")
+        self.root.update()
+        for control in (w.model_warning, w.save_limits):
+            self.assertTrue(control.winfo_ismapped())
+            bottom = control.winfo_rooty() + control.winfo_reqheight()
+            self.assertLessEqual(bottom, w.local.winfo_rooty() + w.local.winfo_height())
+
+    def test_download_totals_and_reset_on_edit(self):
+        w = self.window
+        self.assertEqual(self.asked, [])
+        w.choose(relay.TESTED[0].repo)
+        self.settle()
+        self.assertEqual(w.total.cget("text"), "6.30 GiB total")
+        w.image_choice.invoke()
+        self.assertEqual(w.total.cget("text"), "5.30 GiB total")
+        w.repo.set("different/repository")
+        self.root.update()
+        self.assertFalse(w.remote.selection())
+        self.assertTrue(w.catalog.winfo_ismapped())
+        self.assertEqual(w.get_file.cget("state"), "disabled")
+
+    def test_tested_file_has_priority_unless_link_names_another_file(self):
+        w = self.window
+        tested = self.files(relay.TESTED[0].repo)[0]
+        other = dict(tested, name="other.gguf", sha256="f" * 64)
+        with mock.patch.object(relay, "hub_files", return_value=[other, tested]):
+            w.choose(tested["repo"])
+            self.settle()
+            self.assertEqual(w.files[0], tested)
+            w.choose(f'https://huggingface.co/{tested["repo"]}/blob/main/other.gguf')
+            self.settle()
+            self.assertEqual(w.files[0], other)
+
+    def test_cancel_image_transfer_keeps_checked_text_model(self):
+        w = self.window
+        w.choose(relay.TESTED[0].repo)
+        self.settle()
+        w.checked = w.files[0]
+        w.vision_entry = w.checked["vision"]
+        w.transfer_size = w.checked["size"] + w.vision_entry["size"]
+        # Pause the image worker to check the combined progress and cancel deterministically.
+        with mock.patch.object(relay, "download_vision", side_effect=lambda *args: w.cancel.wait(5)):
+            w.start("download")
+            w.complete("ok", sample_model())
+            try:
+                w.report(relay.Transfer(2**29, 2**30))
+                w.win.after_cancel(w.timer)
+                w.poll()
+                self.assertIn("Image support", w.status.get())
+                self.assertIn("5.80 / 6.30 GiB", w.status.get())
+                self.assertAlmostEqual(float(w.progress.place_info()["relwidth"]), 5.8 / 6.3, places=3)
+            finally:
+                w.cancel_job()
+                self.settle()
+        self.assertIn("cancelled", w.status.get())
+        self.assertFalse(w.progress.winfo_manager())
+        self.assertFalse(w.item.vision)
+        self.assertIn(w.item.name, w.library.models)
+
+    def test_download_and_image_completion_selects_the_ready_model(self):
+        w = self.window
+        w.choose(relay.TESTED[0].repo)
+        self.settle()
+        def add_vision(entry, model, report, cancel):
+            return model._replace(vision=entry["name"], vision_sha256=entry["sha256"])
+        with mock.patch.object(relay, "check_remote", return_value=("", False)), \
+                mock.patch.object(relay.messagebox, "askyesno", return_value=True), \
+                mock.patch.object(relay, "download_model", return_value=sample_model()), \
+                mock.patch.object(relay, "download_vision", add_vision):
+            w.download()
+            self.settle()
+        self.assertEqual(w.tabs.select(), str(w.local))
+        self.assertEqual(w.item.vision, "mmproj-F16.gguf")
+        self.assertIn("Image support is ready", w.status.get())
+
+    def test_image_error_keeps_text_and_allows_retry(self):
+        w = self.window
+        w.choose(relay.TESTED[0].repo)
+        self.settle()
+        with mock.patch.object(relay, "check_remote", return_value=("", False)), \
+                mock.patch.object(relay.messagebox, "askyesno", return_value=True), \
+                mock.patch.object(relay, "download_model", return_value=sample_model()), \
+                mock.patch.object(relay, "download_vision", side_effect=OSError("No space")):
+            w.download()
+            self.settle()
+        self.assertIn("Text model saved", w.status.get())
+        self.assertIn("No space", w.status.get())
+        self.assertIn(w.item.name, w.library.models)
+        self.assertFalse(w.item.vision)
+        self.assertEqual(w.get_file.cget("state"), "normal")
+
 
 class SidebarTests(unittest.TestCase):
     def setUp(self):
@@ -382,7 +507,11 @@ class SidebarTests(unittest.TestCase):
         self.root.update()
         self.assertEqual(self.app.current["title"], "First")
         self.assertEqual(self.app.recent_list.pack_slaves(), rows)
-        self.assertEqual([row["bg"] for row in rows], [relay.RAIL, relay.RAIL, "#49414f"])
+        self.assertEqual([row["bg"] for row in rows], [relay.RAIL, relay.RAIL, "#393344"])
+        self.assertEqual([row.marker.winfo_ismapped() for row in rows], [False, False, True])
+        rows[2].button.event_generate("<Enter>")
+        rows[2].button.event_generate("<Leave>")
+        self.assertEqual(rows[2].button["bg"], rows[2]["bg"])
 
     def test_rows_follow_deleted_pinned_and_hidden_chats(self):
         ids = {chat["title"]: chat["id"] for chat in self.app.history.recent()}
@@ -397,6 +526,308 @@ class SidebarTests(unittest.TestCase):
             self.assertEqual(row.winfo_children()[0]["text"], "")
         self.app.toggle_recents()
         self.assertEqual(self.shown(), ["  First", "Third"])
+
+
+    def test_new_chat_protects_first_draft_and_keeps_saved_chat_draft(self):
+        app = self.app
+        chat = app.current
+        app.input.insert("1.0", "A follow-up")
+        with mock.patch.object(relay.messagebox, "askyesno", return_value=False) as confirm:
+            app.new.invoke()
+            confirm.assert_not_called()
+            app.input.insert("1.0", "First message")
+            app.files = [dict(name="test.txt", text="example")]
+            app.new.invoke()
+            confirm.assert_called_once()
+            self.assertEqual(app.input.get("1.0", "end-1c"), "First message")
+            self.assertEqual(len(app.files), 1)
+            confirm.return_value = True
+            app.new.invoke()
+            self.assertEqual(app.input.get("1.0", "end-1c"), "")
+            self.assertFalse(app.files)
+            app.open_chat(chat)
+            self.assertEqual(app.input.get("1.0", "end-1c"), "A follow-up")
+
+    def test_window_close_protects_an_attachment_in_another_chat(self):
+        app = self.app
+        app.files = [dict(name="test.txt", text="draft")]
+        app.new.invoke()
+        with mock.patch.object(app, "close") as close, \
+                mock.patch.object(relay.messagebox, "askyesno", return_value=False) as confirm:
+            app.request_close()
+            close.assert_not_called()
+            confirm.assert_called_once()
+            confirm.return_value = True
+            app.request_close()
+            close.assert_called_once()
+
+    def test_four_previews_and_remove_buttons_fit_in_small_window(self):
+        import numpy as np
+        app = self.app
+        png = relay.images.encode_png(np.zeros((64,112,3), dtype="u1"))
+        app.files = [relay.images.picture(f"{i}.png",112,64,png,png) for i in range(4)]
+        app.input.insert("1.0", "A long draft. " * 150)
+        app.update_tools()
+        for geometry in ("570x440", "1160x770", "570x440"):
+            self.root.geometry(geometry)
+            self.root.update()
+            tiles = app.thumbs.winfo_children()
+            self.assertEqual(len(tiles), 4)
+            for tile in tiles:
+                self.assertTrue(tile.winfo_ismapped())
+                self.assertEqual(tile.winfo_width(), tile.winfo_reqwidth())
+                self.assertTrue(tile.winfo_children()[-1].winfo_ismapped())
+            self.assertTrue(app.action.winfo_ismapped())
+            self.assertGreaterEqual(app.log.winfo_height(), 25)
+            self.assertIsNotNone(app.input.dlineinfo("insert"))
+        tiles[-1].winfo_children()[-1].invoke()
+        self.assertEqual([p.name for p in app.files], ["0.png","1.png","2.png"])
+
+    def test_matching_images_in_separate_drafts_have_independent_controls(self):
+        import numpy as np
+        app = self.app
+        png = relay.images.encode_png(np.zeros((8,8,3), dtype="u1"))
+        first, second = app.history.recent()[:2]
+        for chat in (first, second):
+            app.open_chat(chat)
+            app.files = [relay.images.picture("chart.png",8,8,png,png)]
+            app.update_tools()
+        app.open_chat(first)
+        app.thumbs.winfo_children()[0].winfo_children()[-1].invoke()
+        self.assertFalse(app.files)
+        app.open_chat(second)
+        self.assertEqual(len(app.files), 1)
+
+    def test_resize_keeps_the_latest_reply_and_its_controls(self):
+        app = self.app
+        chat = None
+        for i in range(6):
+            previous = app.history.load(chat["id"]) if chat else []
+            chat, turn = app.history.start(chat, previous, "model", f"Question {i}")
+            app.history.save(turn | dict(answer=f"Reply {i}", state="complete"))
+        app.open_chat(chat)
+        self.root.update()
+        for geometry, compact in (("570x440", True), ("1160x770", False), ("570x440", True)):
+            self.root.geometry(geometry)
+            self.root.update()
+            self.assertEqual(app.log.yview()[1], 1.0)
+            self.assertEqual(app.log.get("1.0","end").count("Usage unavailable"), 6)
+            self.assertEqual(len(app.log.window_names()), 6)
+            self.assertEqual(len(app.log.image_names()), 12)
+            self.assertEqual(len(app.log.tag_ranges("stat_separator")), 12)
+            self.assertEqual(app.stat_separator == "\n", compact)
+            self.assertEqual(app.dashboard.values[0].winfo_ismapped(), not compact)
+            self.assertTrue(app.dashboard.chart_button.winfo_ismapped())
+
+
+class DesktopWorkflowTests(unittest.TestCase):
+    """Drive the actual Tk controls against an isolated history and record callback failures."""
+
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("No desktop")
+        self.root.attributes("-alpha", 0)
+        self.errors = []
+        self.root.report_callback_exception = lambda kind, error, trace: self.errors.append(error)
+        self.enterContext(mock.patch.object(relay, "monitor_gpu", lambda *args: None))
+        self.app = relay.Chat(self.root, ":memory:")
+        self.app.engine.preview = lambda *args: None
+        self.addCleanup(self.check_callbacks)
+        self.addCleanup(self.app.close)
+        self.history = self.app.history
+        self.root.update()
+
+    def check_callbacks(self):
+        self.assertEqual(self.errors, [])
+
+    def add_chat(self, question="First question", answer="First answer", **fields):
+        chat, turn = self.history.start(None, [], "Model", question)
+        self.history.save(turn | dict(answer=answer, state="complete") | fields)
+        return chat
+
+    def dialog(self, parent=None):
+        win = [w for w in (parent or self.root).winfo_children() if isinstance(w, tk.Toplevel)][-1]
+        win.attributes("-alpha", 0)
+        self.root.update()
+        return win
+
+    def widgets(self, win, kind):
+        for child in win.winfo_children():
+            if isinstance(child, kind):
+                yield child
+            yield from self.widgets(child, kind)
+
+    def button(self, win, text):
+        return next(b for b in self.widgets(win, (tk.Button, tk.Checkbutton)) if b["text"] == text)
+
+    def test_dialog_search_callbacks_are_released_on_close(self):
+        self.app.show_history()
+        history = self.dialog()
+        search = next(e for e in self.widgets(history, tk.Entry) if e["state"] == "normal")
+        history.destroy()
+        journal = self.app.show_journal()
+        journal.win.attributes("-alpha", 0)
+        journal.close()
+        models = self.app.show_models()
+        models.win.attributes("-alpha", 0)
+        models.close()
+        for field in (search.variable, journal.search.variable, models.query, models.repo, models.context):
+            self.assertFalse(field.trace_info())
+
+    def test_history_search_preview_rename_move_and_open(self):
+        first = self.add_chat()
+        chat, turn = self.history.start(first, self.history.load(first["id"]), "Model", "Later")
+        self.history.save(turn | dict(answer="Another response", state="complete"))
+        self.add_chat("Different chat", "Unrelated reply")
+        self.app.show_history()
+        win = self.dialog()
+        search = next(e for e in self.widgets(win, tk.Entry) if e["state"] == "normal")
+        search.insert(0, "First answer")
+        self.root.update()
+        tree = next(self.widgets(win, relay.ttk.Treeview))
+        self.assertEqual(tree.get_children(), (str(first["id"]),))
+        self.assertIn("First answer", next(self.widgets(win, tk.Text)).get("1.0", "end"))
+        self.assertEqual(tree.item(tree.selection()[0], "values")[1], relay.local_time(chat["updated"]))
+        self.button(win, "Pin").invoke()
+        self.button(win, "Rename").invoke()
+        rename = self.dialog(win)
+        name = next(self.widgets(rename, tk.Entry))
+        name.delete(0, "end")
+        name.insert(0, "Renamed")
+        self.button(rename, "Save").invoke()
+        self.assertEqual(self.root.grab_current(), win)
+        self.button(win, "Move").invoke()
+        move = self.dialog(win)
+        next(self.widgets(move, relay.ttk.Combobox)).set("Notes")
+        self.button(move, "Move here").invoke()
+        self.button(win, "Open chat").invoke()
+        self.root.update()
+        self.assertEqual(self.app.current["title"], "Renamed")
+        self.assertEqual(self.app.current["folder"], "Notes")
+        self.assertTrue(self.app.current["pinned"])
+
+    def test_history_delete_requires_confirmation_and_close_is_safe(self):
+        self.app.open_chat(self.add_chat())
+        self.app.show_history()
+        win = self.dialog()
+        delete = self.button(win, "Delete")
+        with mock.patch.object(relay.messagebox, "askyesno", side_effect=[False, True]):
+            delete.invoke()
+            self.assertTrue(self.history.recent())
+            delete.invoke()
+        self.root.update()
+        self.assertIsNone(self.app.current)
+        self.assertFalse(self.history.recent())
+        self.assertEqual(delete["state"], "disabled")
+        # The cleanup closes Relay while History is still open.
+
+    def test_journal_filters_selection_export_and_original(self):
+        self.add_chat("Other", "Unrelated reply")
+        chat = self.add_chat()
+        journal = self.app.show_journal()
+        self.dialog()
+        journal.search.insert(0, '"first answer"')
+        journal.refresh()
+        self.assertEqual(len(journal.rows), 1)
+        journal.marked.set(True)
+        self.assertEqual(journal.matches()[0]["chat_id"], chat["id"])
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "notes.md"
+            with mock.patch.object(relay.filedialog, "asksaveasfilename", return_value=str(target)):
+                journal.export()
+            text = target.read_text(encoding="utf-8")
+            self.assertIn("First answer", text)
+            self.assertNotIn("Other", text)
+        journal.start.insert(0, "invalid")
+        journal.refresh()
+        self.assertTrue(journal.problem)
+        self.assertEqual(journal.ask_btn["state"], "disabled")
+        journal.marked.set(False)
+        journal.preset(0)
+        journal.open_original()
+        self.assertEqual(self.app.current["id"], chat["id"])
+
+    def test_usage_with_incomplete_counts_and_private_export(self):
+        self.app.open_chat(self.add_chat(usage=dict(prompt_tokens=7, total_tokens=11)))
+        self.app.show_usage()
+        win = self.dialog()
+        tabs = next(self.widgets(win, relay.ttk.Notebook))
+        tabs.select(1)
+        self.root.update()
+        calls = list(self.widgets(win, relay.ttk.Treeview))[-1]
+        self.assertEqual(calls.set("0", "Check"), "review")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "export.json"
+            with mock.patch.object(relay.messagebox, "askokcancel", side_effect=[False, True]), \
+                    mock.patch.object(relay.filedialog, "asksaveasfilename", return_value=str(path)) as choose:
+                self.button(win, "Token IDs").invoke()
+                choose.assert_not_called()
+                self.button(win, "Token IDs").invoke()
+            row = json.loads(path.read_text(encoding="utf-8"))["turns"][0]
+            self.assertEqual((row["check"], row["total_tokens"]), ("review", 11))
+        self.button(win, "Audit guide").invoke()
+        guide = self.dialog(win)
+        self.assertTrue(next(self.widgets(guide, tk.Text)).get("1.0", "end").strip())
+        guide.destroy()
+        self.assertEqual(self.root.grab_current(), win)
+
+    def test_appearance_profile_and_summary(self):
+        self.app.show_appearance()
+        win = self.dialog()
+        fields = list(self.widgets(win, relay.ttk.Combobox))
+        fields[1].set("14")
+        fields[3].set("High contrast")
+        fields[3].event_generate("<<ComboboxSelected>>")
+        self.button(win, "Apply").invoke()
+        self.assertEqual(self.history.appearance(self.app.chat_fonts)["size"], 14)
+        self.assertEqual(self.app.log["bg"], "#000000")
+        self.app.show_profile()
+        win = self.dialog()
+        next(self.widgets(win, relay.ttk.Combobox)).set("Tutor")
+        next(self.widgets(win, tk.Text)).insert("1.0", "Use examples.")
+        self.button(win, "Use for new chats").invoke()
+        self.button(win, "Apply").invoke()
+        self.assertEqual(self.history.profile(None), dict(name="Tutor", instructions="Use examples."))
+        self.app.show_memory()
+        win = self.dialog()
+        self.assertIn("Choose a local model", next(self.widgets(win, tk.Text)).get("1.0", "end"))
+
+    def test_saved_and_draft_attachments_and_edit_cancel(self):
+        self.app.open_chat(self.add_chat(details={"files": [dict(name="sample.txt", text="Document content")]}))
+        turn = self.app.turns[-1]
+        self.app.show_files(turn)
+        win = self.dialog()
+        self.assertIn("Document content", next(self.widgets(win, tk.Text)).get("1.0", "end"))
+        self.button(win, "Attach again").invoke()
+        self.app.show_files()
+        self.button(self.dialog(), "Remove selected").invoke()
+        self.assertFalse(self.app.files)
+        self.assertTrue(turn["details"]["files"])
+        self.app.edit(turn)
+        win = self.dialog()
+        self.assertEqual(next(self.widgets(win, tk.Text)).get("1.0", "end-1c"), turn["question"])
+        self.button(win, "Cancel").invoke()
+        self.assertEqual(len(self.history.recent()), 1)
+
+    def test_dashboard_and_updates_work_without_live_services(self):
+        dashboard = self.app.dashboard
+        dashboard.open()
+        win = self.dialog()
+        for stats in (("Disabled", None, None, None), ("GPU", 0, 1.0, 8.0), ("GPU", 75, 3.0, 8.0)):
+            dashboard.readings.put(stats)
+        dashboard.update()
+        self.assertEqual(len(dashboard.samples), 3)
+        win.destroy()
+        self.app.show_appearance()
+        owner = self.dialog()
+        with mock.patch.object(relay.updates, "check") as check:
+            self.app.updates.show(owner)
+            self.dialog(owner)
+            self.app.updates.hide()
+            check.assert_not_called()
+        self.assertEqual(self.root.grab_current(), owner)
 
 
 class DeletionTests(unittest.TestCase):

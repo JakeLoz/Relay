@@ -10,7 +10,7 @@ import sqlite3
 import struct
 import subprocess
 import time
-from tkinter import filedialog, messagebox, simpledialog
+from tkinter import filedialog, messagebox
 import os
 from pathlib import Path
 import queue
@@ -43,11 +43,13 @@ PERSONAS = {
     "Analyst": "Separate evidence from assumptions. Compare alternatives, risks and tradeoffs before recommending one.",
 }
 DEFAULT_PROFILE = {"name": "General", "instructions": ""}
-CHAT_FONTS = ("Cascadia Mono", "OCR A Extended", "Consolas", "Lucida Console", "DejaVu Sans Mono",
-              "Ubuntu Sans Mono", "Courier New", "Segoe UI")
+CHAT_FONTS = ("Segoe UI", "Cascadia Mono", "Consolas", "Lucida Console", "DejaVu Sans Mono",
+              "Ubuntu Sans Mono", "Courier New", "OCR A Extended")
 CHAT_SPACING = {"Compact": (1, 3, 12), "Standard": (3, 5, 20), "Relaxed": (6, 9, 26)}
+SHELL = "#24242a"
+COMPOSER = "#313138"
 CHAT_THEMES = {
-    "Standard": ("#2b2a2e", "#f0ede9", "#363539", "#faf7f2"),
+    "Standard": (SHELL, "#efedf3", COMPOSER, "#faf9fd"),
     "High contrast": ("#000000", "#ffffff", "#080808", "#ffffff"),
 }
 DEFAULT_SIZE = 12
@@ -104,11 +106,18 @@ def verify(turn):
     u = turn["usage"]
     if u.get("prompt_tokens") is None:
         return "unmeasured"
-    ids = turn["ids"]
+    ids = turn.get("ids") or {}
     run = turn.get("run") or turn.get("details",{}).get("run",{})
+    # Incomplete usage records should remain visible and exportable for review.
+    if any(u.get(k) is None for k in ("output_tokens","total_tokens")):
+        return "review"
     # Older, externally measured turns lack local token IDs. Keep the original counts.
     if run.get("provider"):
         return "legacy" if u["prompt_tokens"] + u["output_tokens"] == u["total_tokens"] else "review"
+    if (any(u.get(k) is None for k in ("fresh_prompt","cached_prompt","eog_tokens","compute_ms",
+                                       "prompt_eval_ms","decode_eval_ms")) or
+            any(not isinstance(ids.get(k),list) for k in ("prompt","output","eog"))):
+        return "review"
     context, reply = run.get("context",LIMIT), run.get("reply_limit",REPLY_LIMIT)
     cap = run.get("summary_limit",SUMMARY_LIMIT) if turn.get("kind","").startswith("summary") else reply
     checks = (
@@ -135,7 +144,7 @@ def export_audit(path, chat, turns, detailed=False):
                    **run, status=t["state"], **t["usage"], check=verify(t), kind=t["kind"])
         row = {key: row[key] for key in columns if key in row}
         if detailed:
-            row["ids"] = t["ids"]
+            row["ids"] = t.get("ids",{})
         rows.append(row)
     with open(path, "w", encoding="utf-8" if detailed else "utf-8-sig", newline="") as out:
         if detailed:
@@ -1110,6 +1119,11 @@ def hub_files(repo, wanted=""):
     return [best]+[f for f in files if f is not best]
 
 
+class Transfer(NamedTuple):
+    received: int
+    size: int
+
+
 def fetch(entry, inspect, report, cancel):
     """Download one file into the models folder, or use the copy already there. `inspect` must accept it first."""
     import shutil, tempfile
@@ -1119,8 +1133,10 @@ def fetch(entry, inspect, report, cancel):
     digest, size = entry["sha256"], entry["size"]
     final = folder/(digest+".gguf")
     if final.exists():
+        report("Verifying the saved file…")
         if not unchanged(final,digest):
             raise ValueError("The local download has changed. Check the models folder.")
+        report(Transfer(size, size))
         return final, inspect(final,digest)
     if shutil.disk_usage(folder).free < size + 64*1024**2:
         raise ValueError("Not enough free space for this file.")
@@ -1136,7 +1152,7 @@ def fetch(entry, inspect, report, cancel):
                     raise ValueError("The file is larger than the published size.")
                 out.write(chunk)
                 h.update(chunk)
-                report(f'Downloading   {out.tell()/2**30:.2f} / {size/2**30:.2f} GiB   ·   {100*out.tell()/size:.0f}%')
+                report(Transfer(out.tell(), size))
         if pending.stat().st_size != size or h.hexdigest()!=digest:
             raise ValueError("Download integrity check failed. The incomplete file was discarded.")
         item = inspect(pending,digest)
@@ -1686,8 +1702,9 @@ def math_spans(source, tags):
 class ReplyView:
     """Render only the current assistant turn, leaving the model's text intact."""
 
-    def __init__(self, log):
+    def __init__(self, log, inset=0):
         self.log = log
+        self.inset = inset
         self.parser = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"])
         self.parser.inline.ruler.before("escape", "math", math_rule)
         log.tag_config("math", foreground="#d7c4f3")
@@ -1742,7 +1759,7 @@ class ReplyView:
         font = (family, self.size + offset,
                 "bold" if "strong" in tags or "heading" in tags else "normal",
                 "italic" if "em" in tags else "roman")
-        left = self.body.measure(indent)
+        left = self.inset + self.body.measure(indent)
         self.log.tag_config(name, font=font, lmargin1=left, lmargin2=left + self.body.measure(hanging))
 
     def style(self, tags, indent, hanging):
@@ -1904,13 +1921,15 @@ def monitor_gpu(stop, readings):
 
 
 # Desktop surfaces. Keep native text editing, keyboard focus and combobox semantics.
-SHELL = "#2b2a2e"
-RAIL = "#222125"
-RULE = "#423f47"
-INK = "#faf7f2"
-QUIET = "#b7b1bb"
-ACCENT = "#cab8ef"
+RAIL = "#1b1b20"
+RULE = "#3c3b44"
+INK = "#faf9fd"
+QUIET = "#b8b6c4"
+ACCENT = "#c9b6ff"
 PRIMARY_INK = "#281f33"
+PANEL = "#2e2e36"
+MINT = "#9cdbbc"
+CORAL = "#ffbcaa"
 UI = "Segoe UI"
 BOLD = "Segoe UI Semibold"
 MONO = "Cascadia Mono"
@@ -1948,6 +1967,16 @@ def load_icons(root):
         root.tk.call(str(image), "copy", str(atlas), "-from", x, 0, x+size, size)
         icons[name] = image
         x += size
+    # The bundled Windows icon also contains transparent PNG frames.
+    try:
+        data = (APP_DIR / "assets" / "Relay.ico").read_bytes()
+        count = struct.unpack_from("<H", data, 4)[0]
+        frames = struct.iter_unpack("<BBBBHHII", data[6:6+count*16])
+        size, offset = next((size, offset) for w,h,_,_,_,_,size,offset in frames if w == h == 96)
+        mark = tk.PhotoImage(master=root, data=data[offset:offset+size])
+        icons["brand"], icons["assistant"] = mark.subsample(3), mark.subsample(4)
+    except (OSError, StopIteration, struct.error, tk.TclError):
+        icons["brand"] = icons["assistant"] = icons["chat"]
     set_window_icon(root, icons["chat"])
     return icons
 
@@ -1967,13 +1996,22 @@ def desktop_theme(root):
     style.theme_use("clam")
     style.configure(".",background=SHELL,foreground=INK,bordercolor=RULE,
                     lightcolor=RULE,darkcolor=RULE,focuscolor=ACCENT)
-    style.configure("Dialog.TNotebook",background=SHELL,borderwidth=0,
+    style.configure("Dialog.TNotebook",background=SHELL,borderwidth=0,tabmargins=0,
                     bordercolor=SHELL,lightcolor=SHELL,darkcolor=SHELL)
-    style.configure("Dialog.TNotebook.Tab",font=(BOLD,11),padding=(15,8),background="#363539",
-                    foreground="#d0cad3",bordercolor=SHELL,lightcolor=SHELL,darkcolor=SHELL)
-    style.map("Dialog.TNotebook.Tab",background=[("selected","#49414f"),("active","#4a464e")],
-              foreground=[("selected","#e7dcfb"),("active",INK)],
-              padding=[("selected",(15,8))],expand=[("selected",(0,0,0,0))])
+    style.configure("Dialog.TNotebook.Tab",font=(BOLD,11),padding=(14,8),background=SHELL,
+                    bordercolor=SHELL,lightcolor=SHELL,darkcolor=SHELL,foreground=QUIET)
+    fills = [("selected","#433953"),("active",COMPOSER),("!selected",SHELL)]
+    style.map("Dialog.TNotebook.Tab",background=fills,bordercolor=fills,lightcolor=fills,darkcolor=fills,
+              padding=[("selected",(14,8))],expand=[("selected",(0,0,0,0))],
+              foreground=[("selected","#ecdeff"),("active",INK)])
+    scale = max(1, float(root.tk.call("tk","scaling"))*72/96)
+    style.configure("Chat.Treeview", background=PANEL, fieldbackground=PANEL, foreground=INK,
+                    rowheight=round(39*scale), borderwidth=0, bordercolor=PANEL, lightcolor=PANEL,
+                    darkcolor=PANEL, font=(UI,11))
+    style.map("Chat.Treeview", background=[("selected","#49405e")], foreground=[("selected","#f4edff")])
+    style.configure("Chat.Treeview.Heading", background=RAIL, foreground=QUIET, font=(BOLD,10),
+                    lightcolor=RAIL, darkcolor=RAIL, bordercolor=RAIL, padding=(5,7))
+    style.map("Chat.Treeview.Heading",background=[("active",COMPOSER)])
     style.configure("TCombobox", padding=6, font=(UI, 11), background="#403d44",
                     fieldbackground="#403d44", foreground=INK, arrowcolor="#d0cad3",
                     bordercolor="#59545e", lightcolor="#403d44", darkcolor="#403d44")
@@ -1982,10 +2020,10 @@ def desktop_theme(root):
               arrowcolor=[("active", ACCENT)], background=[("active", "#59545e")],
               selectforeground=[("readonly", INK)], selectbackground=[("readonly", "#403d44")],
               bordercolor=[("focus", "#9885ad"), ("active", "#aca4b3")])
-    style.configure("Model.TCombobox", padding=(5, 5, 6, 5), arrowsize=14,
-                    bordercolor=SHELL, lightcolor=SHELL, darkcolor=SHELL, background=SHELL)
-    style.map("Model.TCombobox", fieldbackground=[("readonly", SHELL)],
-              selectbackground=[("readonly", SHELL)], bordercolor=[("focus", "#9885ad"), ("!focus", SHELL)],
+    style.configure("Model.TCombobox", padding=(9, 5, 7, 5), arrowsize=15,
+                    bordercolor=RULE, lightcolor=COMPOSER, darkcolor=COMPOSER, background=COMPOSER)
+    style.map("Model.TCombobox", fieldbackground=[("readonly", COMPOSER)],
+              selectbackground=[("readonly", COMPOSER)], bordercolor=[("focus", ACCENT), ("active", "#9885ad")],
               foreground=[("disabled", QUIET), ("readonly", INK)])
     for key, value in (("background","#363539"), ("foreground",INK), ("selectBackground","#665579"),
                        ("selectForeground","white"), ("font",(UI,11)), ("borderWidth",0)):
@@ -2000,14 +2038,14 @@ def desktop_theme(root):
         style.map(name, background=[("active", "#aca4b3")])
     if sys.platform=="win32":
         # Older Windows versions simply keep the system caption.
-        def caption(event):
-            if event.widget is root:
+        def dark_caption(event):
+            if isinstance(event.widget,(tk.Tk,tk.Toplevel)):
                 try:
-                    hwnd = ct.c_void_p(int(root.frame(), 16))
+                    hwnd = ct.c_void_p(int(event.widget.frame(), 16))
                     ct.windll.dwmapi.DwmSetWindowAttribute(hwnd,20,ct.byref(ct.c_int(1)),4)
                 except (AttributeError, OSError, ValueError, tk.TclError):
                     pass
-        root.bind("<Map>", caption, add="+")
+        root.bind_all("<Map>", dark_caption, add="+")
 
 
 class Surface(tk.Canvas):
@@ -2073,14 +2111,130 @@ def tool(parent, name, command, image=None, *, fg="#e4dfe6", hover="#403d44", si
             parent.paint(color, "#e7dcfb" if focused else color)
     for ev in ("<Enter>","<Leave>","<FocusIn>","<FocusOut>"):
         button.bind(ev,highlight)
-    button.bind("<Return>", lambda e: button.invoke())
+    def activate(event):
+        button.invoke()
+        return "break"
+    button.bind("<Return>",activate)
     if rounded:
         parent.bind("<ButtonRelease-1>",lambda e:button.invoke())
     return button
 
 
+def window_size(win, width, height, minimum):
+    """Size dialogs for the current text scale and the available desktop."""
+    scale = max(1, round(float(win.tk.call("tk","scaling")) * 72/96, 2))
+    available = win.winfo_screenwidth()-50, win.winfo_screenheight()-80
+    low = [min(limit, round(size*scale)) for limit,size in zip(available,minimum)]
+    win.minsize(*low)
+    w, h = [min(limit, max(size, floor)) for limit,size,floor in zip(available,(width,height),low)]
+    win.geometry(f"{w}x{h}")
+    return scale
+
+
+def action_button(parent, text, callback, primary=False, side="left", *, danger=False):
+    """Pack the rounded surround and return the native button for state changes."""
+    shell = Surface(parent, ACCENT if primary else "#42414c", radius=9)
+    shell.pack(side=side, padx=(0,7) if side=="left" else (7,0))
+    button = tool(shell, text, callback, fg=PRIMARY_INK if primary else CORAL if danger else INK,
+                  hover="#dfcff9" if primary else "#53515f", rounded=True, bold=True, padx=4, pady=2)
+    if primary:
+        button.configure(disabledforeground="#5d536f")
+    button.pack(pady=5, padx=8)
+    return button
+
+
+def watch_field(owner, variable, callback):
+    """Release the Tcl callback and its captured dialog when the owner closes."""
+    token = variable.trace_add("write",callback)
+    def detach(event):
+        if event.widget is owner:
+            variable.trace_remove("write",token)
+    owner.bind("<Destroy>",detach,add="+")
+
+
+def field_entry(parent, var, hint="", *, numeric=False, width=None):
+    field = Surface(parent, RAIL, "#514f5d", 9)
+    field.pack(fill="x", expand=not numeric and not width, side="top" if numeric else "left",
+               padx=(0,8) if width else 0)
+    entry = tk.Entry(field, textvariable=var, width=width or 1, font=(MONO if numeric else UI,11),
+                     bg=RAIL, disabledbackground=RAIL, disabledforeground=QUIET, fg=INK,
+                     insertbackground=INK, selectbackground="#62547d", bd=0, relief="flat")
+    entry.variable = var
+    entry.pack(fill="x", padx=11, pady=8)
+    entry.bind("<FocusIn>", lambda e:field.paint(RAIL,ACCENT))
+    entry.bind("<FocusOut>", lambda e:field.paint(RAIL,"#514f5d"))
+    if hint:
+        placeholder = tk.Label(entry, text=hint, bg=RAIL, fg="#aaa7b5", font=(UI,11), anchor="w", cursor="xterm")
+        placeholder.bind("<Button-1>", lambda e:entry.focus_set())
+        def show(*args):
+            if var.get():
+                placeholder.place_forget()
+            else:
+                placeholder.place(x=3, rely=.5, anchor="w")
+        watch_field(entry,var,show)
+        show()
+    return entry
+
+
+def strip(parent, *, side="top", padx=20, pady=0):
+    row = tk.Frame(parent, bg=parent["bg"])
+    row.pack(side=side, fill="x", padx=padx, pady=pady)
+    return row
+
+
+def heading(parent, text, icon=None):
+    row = strip(parent, pady=(16,12))
+    if icon:
+        tk.Label(row, image=icon, bg=row["bg"]).pack(side="left", padx=(0,8))
+    tk.Label(row, text=text, font=(BOLD,16), bg=row["bg"], fg=INK).pack(side="left")
+    return row
+
+
+def caption(parent, text="", *, color=QUIET, font=(UI,10), var=None, **pack):
+    label = tk.Label(parent, text=text, textvariable=var, bg=parent["bg"], fg=color,
+                     anchor="w", justify="left", width=1, font=font)
+    label.pack(fill="x", **pack)
+    label.bind("<Configure>", lambda e:label.configure(wraplength=max(100,e.width-5)))
+    return label
+
+
+def check_option(parent, text, var, command=None, side="left"):
+    button = tk.Checkbutton(parent, text=text, variable=var, command=command, bg=parent["bg"],
+                            fg=INK, selectcolor=RAIL, activebackground=parent["bg"],
+                            activeforeground=ACCENT, font=(UI,10), cursor="hand2")
+    button.pack(side=side, padx=4)
+    return button
+
+
+def panel(parent, *, padx=20, pady=0, inset=14, expand=True, fill=PANEL):
+    card = Surface(parent, fill, RULE, 13)
+    card.pack(fill="both" if expand else "x", expand=expand, padx=padx, pady=pady)
+    body = tk.Frame(card, bg=fill)
+    body.pack(fill="both", expand=True, padx=inset, pady=inset)
+    return body
+
+
+def text_box(parent, *, editable=False, font=(UI,11), bg=PANEL, fg=INK, **options):
+    view = ScrolledText(parent, width=1, height=1, wrap="word", bd=0, font=font, bg=bg, fg=fg,
+                        undo=editable, state="normal" if editable else "disabled", insertbackground=INK,
+                        selectbackground="#62547d", selectforeground=INK, **options)
+    view.pack(fill="both", expand=True)
+    return view
+
+
+def replace_text(view, text):
+    view.configure(state="normal")
+    view.delete("1.0", "end")
+    view.insert("1.0", text)
+    view.configure(state="disabled")
+    view.yview_moveto(0)
+
+
 class Transcript(tk.Text):
     """Ease wheel movement in pixels. Normal keyboard and thumb scrolling stay native."""
+    # Align message content with the speaker's name, beside the icon.
+    INSET = 36
+
     def __init__(self,parent):
         super().__init__(parent, width=1,height=1,wrap="word",bd=0,highlightthickness=0,
                          padx=20,pady=12,font=(UI,12),spacing3=5,state="disabled",
@@ -2129,13 +2283,14 @@ class Dashboard:
         self.active = False
         self.strip = strip = tk.Frame(parent,bg=SHELL)
         self.values=[]
-        for color in ("#a9dbc1","#d6cfd8","#d7c4f3"):
+        for color in (QUIET,QUIET,"#d7c4f3"):
             label=tk.Label(strip,text="—",bg=SHELL,fg=color,cursor="hand2",
                            font=(MONO,9),padx=8,pady=3)
             label.pack(side="left")
             label.bind("<Button-1>",self.open)
             self.values.append(label)
-        tool(strip,"",self.open,icon,padx=6,pady=2).pack(side="left")
+        self.chart_button=tool(strip,"",self.open,icon,padx=6,pady=2)
+        self.chart_button.pack(side="left")
 
         self.display()
         threading.Thread(target=monitor_gpu, args=(self.stop, self.readings), daemon=True).start()
@@ -2143,6 +2298,16 @@ class Dashboard:
     def rate(self, speed, active=False):
         self.speed, self.active = speed, active
         self.display()
+
+    def compact(self, narrow):
+        # Keep the performance graphs one click away even if the readings
+        # would otherwise force the header onto a second line.
+        anchor = self.values[2] if self.values[2].winfo_manager() else self.chart_button
+        for widget in self.values[:2]:
+            if narrow:
+                widget.pack_forget()
+            else:
+                widget.pack(side="left",before=anchor)
 
     def update(self):
         while not self.readings.empty():
@@ -2158,49 +2323,77 @@ class Dashboard:
         ram = "—" if not total else f"{used:.1f} GiB"
         speed = "—" if self.speed is None else f"{self.speed:.1f}"
         last = "Live" if self.active else "Last"
-        for widget, text in zip(self.values, (f"GPU  {gpu}", f"VRAM  {ram}", f"{last}  {speed} tok/s")):
+        for widget, text in zip(self.values, (f"GPU {gpu}", f"VRAM {ram}", f"{last} {speed} tok/s")):
             widget.configure(text=text)
+        if self.speed is None and not self.active:
+            self.values[2].pack_forget()
+        elif not self.values[2].winfo_manager():
+            self.values[2].pack(side="left",before=self.chart_button)
         if self.window and self.window.winfo_exists():
             self.title.set(name)
-            for i, (chart, title, value, maximum) in enumerate(zip(self.charts,
-                    ("GPU utilization", "VRAM in use", f"{last} generation speed"),
-                    (gpu, f"{used:.1f} / {total:g} GiB" if total else ram, speed + " tok/s"), (100, total or 1, max([10] + [s[2] or 0 for s in self.samples])))):
-                chart.delete("all")
-                w, h = chart.winfo_width(), chart.winfo_height()
-                color = self.values[i].cget("fg")
-                chart.create_text(12, 15, anchor="w", text=title, fill="#f0ede9", font=("Segoe UI Semibold", 11))
-                chart.create_text(w-12, 15, anchor="e", text=value, fill=color, font=("Segoe UI Semibold", 11))
-                step = (w-24) / 60
-                for j, sample in enumerate(reversed(self.samples)):
-                    x = w - 12 - (j + .5) * step
-                    if sample[i] is not None:
-                        y = h - 9 - (h-42) * min(1, sample[i] / maximum)
-                        chart.create_line(x, h-8, x, y, fill=color, width=max(1, step-1))
+            metrics = (("GPU utilization",gpu,100,ACCENT,"#403951"),
+                       ("Video memory",f"{used:.1f} / {total:g} GiB" if total else ram,total or 1,MINT,"#30443f"),
+                       (f"{last} generation speed",speed+" tok/s",max([10]+[s[2] or 0 for s in self.samples]),
+                        "#f7c88c","#493c35"))
+            for i,(label,reading,chart) in enumerate(self.charts):
+                title,value,maximum,color,shade = metrics[i]
+                label.configure(text=title)
+                reading.configure(text=value,fg=color)
+                self.graph(chart,i,maximum,color,shade)
 
-    def open(self, event=None):
+    def graph(self,chart,index,maximum,color,shade):
+        chart.delete("all")
+        w,h = chart.winfo_width()-5,chart.winfo_height()-5
+        if w<5 or h<5:
+            return
+        for y in (4,h//2,h):
+            chart.create_line(0,y,w,y,fill="#484752",dash=(3,5))
+        # Missing readings break the line. A zero sample is still a real reading.
+        points = []
+        for i,sample in enumerate(self.samples):
+            value = sample[index]
+            if value is not None:
+                x = w-(len(self.samples)-1-i)*(w-4)/59
+                y = h-(h-4)*min(1,max(0,value/maximum))
+                points.extend((x,y))
+            if points and (value is None or i==len(self.samples)-1):
+                if len(points)>2:
+                    chart.create_polygon(points[0],h,*points,points[-2],h,fill=shade)
+                    chart.create_line(*points,fill=color,width=2,joinstyle="round")
+                x,y = points[-2:]
+                chart.create_oval(x-3,y-3,x+3,y+3,fill=color,outline="")
+                points.clear()
+        if not any(s[index] is not None for s in self.samples):
+            chart.create_text(w/2,h/2,fill=QUIET,font=(UI,10),
+                              text="Reading samples…" if not self.samples else "No readings available")
+
+    def open(self,event=None):
         if self.window and self.window.winfo_exists():
             self.window.lift()
             return
-        win = self.window = tk.Toplevel(self.values[0].winfo_toplevel(), bg="#2b2a2e")
+        win = self.window = tk.Toplevel(self.strip.winfo_toplevel(),bg=SHELL)
         set_window_icon(win)
         win.title(f"Performance · {APP_NAME}")
-        win.geometry("600x495")
-        win.minsize(465, 405)
-        win.bind("<Escape>", lambda e: win.destroy())
+        window_size(win,710,605,(510,465))
+        win.bind("<Escape>",lambda e:win.destroy())
+        top = heading(win,"Performance")
+        tk.Label(top,text="Last 60 samples",bg=SHELL,fg=QUIET,font=(UI,10)).pack(side="right")
         self.title = tk.StringVar()
-        tk.Label(win, textvariable=self.title, font=("Segoe UI Semibold", 14), bg="#2b2a2e",
-                 fg="white").pack(anchor="w", padx=16, pady=(14, 5))
-        tk.Label(win, text="Last 60 samples   ·   GPU and VRAM include all apps on this adapter.",
-                 font=("Segoe UI", 10), bg="#2b2a2e", fg="#b7b1bb").pack(anchor="w", padx=16)
+        caption(win,var=self.title,color=ACCENT,font=(BOLD,11),padx=20,pady=(0,10))
+        caption(win,"GPU and video memory include all apps. Speed averages output after the first token. "
+                    "Idle samples show zero.",padx=20,pady=(2,14),side="bottom")
         self.charts = []
         for _ in range(3):
-            chart = tk.Canvas(win, height=98, bg="#363539", highlightthickness=0)
-            chart.pack(fill="both", expand=True, padx=16, pady=5)
-            self.charts.append(chart)
-        tk.Label(win, text="Speed averages output tokens after the first token. Idle samples show zero.",
-                 bg="#2b2a2e", fg="#b7b1bb", wraplength=430, justify="left",
-                 font=("Segoe UI", 10)).pack(anchor="w", padx=16, pady=(3, 10))
-        self.charts[-1].bind("<Configure>", lambda e: self.display())
+            body = panel(win,pady=(0,10),inset=11)
+            bar = strip(body,padx=2)
+            label = tk.Label(bar,font=(BOLD,11),fg=INK,bg=PANEL)
+            label.pack(side="left")
+            value = tk.Label(bar,font=(BOLD,13),bg=PANEL)
+            value.pack(side="right")
+            chart = tk.Canvas(body,height=1,width=1,bg=PANEL,highlightthickness=0)
+            chart.pack(fill="both",expand=True,pady=(7,0))
+            self.charts.append((label,value,chart))
+        self.charts[-1][2].bind("<Configure>",lambda e:self.display())
         self.display()
 
 
@@ -2209,6 +2402,23 @@ def model_file_size(cfg):
         return f"{Path(cfg.path).stat().st_size / 2**30:.2f} GiB"
     except OSError:
         return "Missing"
+
+
+def fit_name(name, font, width):
+    """Keep the identifying suffix of long model names and GGUF filenames visible."""
+    if font.measure(name)<=width:
+        return name
+    lo, hi = 0, len(name)
+    def short(n):
+        tail = min(n//2,16)
+        return name[:n-tail]+"…"+name[len(name)-tail:]
+    while lo<hi:
+        mid=(lo+hi+1)//2
+        if font.measure(short(mid))<=width:
+            lo=mid
+        else:
+            hi=mid-1
+    return short(lo)
 
 
 class ModelShelf(tk.Frame):
@@ -2227,7 +2437,7 @@ class ModelShelf(tk.Frame):
         if app.turns or app.recall:
             self.place_forget()
             return
-        width = min(778, self.master.winfo_width() - 48)
+        width = min(820, self.master.winfo_width() - 48)
         height = self.master.winfo_height()
         models = list(app.library.models.values())
         selected = app.model
@@ -2235,8 +2445,12 @@ class ModelShelf(tk.Frame):
             self.place_forget()
             return
         # Keep navigation reachable even with a tall composer or a compact window.
-        row_height = self.line + 30
-        room = height - (4*self.line + 36)
+        room = height - (5*self.line + 30)
+        # Native button padding grows with the font, in addition to the row's margins.
+        compact = round(1.8*self.line) + 18
+        expanded = compact + self.line + 3
+        details = room >= min(3,len(models)) * expanded
+        row_height = expanded if details else compact
         slots = min(5, len(models), max(0, room // row_height))
         # Only rebuild rows as the name column shrinks enough to clip a label.
         # Otherwise Tk stretches the grid without re-reading GGUF file sizes.
@@ -2244,7 +2458,7 @@ class ModelShelf(tk.Frame):
         col_width = max(86, self.numeric_font.measure("262,144") + 26)
         available = width - columns*col_width - 78
         widest = max((self.name_font.measure(m.name) for m in models), default=0)
-        key = (columns, min(available, widest), slots, selected, tuple(models),
+        key = (columns, min(available, widest), slots, selected, tuple(models), app.library.default, details,
                self.master["bg"], height < 180)
         if key != self.layout_key:
             self.layout_key = key
@@ -2252,7 +2466,7 @@ class ModelShelf(tk.Frame):
                 child.destroy()
             self.configure(bg=self.master["bg"])
             if models:
-                self.library(models, selected, slots, columns, col_width, available)
+                self.library(models, selected, slots, columns, col_width, available, details)
             else:
                 self.first_model(height)
         self.place(relx=.5, rely=.49, anchor="center", width=width)
@@ -2266,16 +2480,17 @@ class ModelShelf(tk.Frame):
                      font=(UI, 11), fg=QUIET, bg=bg, wraplength=416).pack(pady=(6, 14))
         bar = tk.Frame(self, bg=bg)
         bar.pack(pady=4)
-        self.app.button(bar, "Import GGUF", self.app.import_model, True).pack(side="left", padx=4)
-        self.app.button(bar, "Download", lambda: self.app.show_models("hub")).pack(side="left", padx=4)
+        action_button(bar, "Import GGUF", self.app.import_model, True)
+        action_button(bar, "Download", lambda: self.app.show_models("hub"))
 
-    def library(self, models, selected, slots, column_count, col_width, available):
+    def library(self, models, selected, slots, column_count, col_width, available, details):
         bg = self["bg"]
         head = tk.Frame(self, bg=bg)
         head.pack(fill="x")
-        tk.Label(head, text="Local models", bg=bg, fg=INK, font=(BOLD, 16)).pack(side="left")
-        tool(head, "Download", lambda: self.app.show_models("hub"), fg=ACCENT, bold=True).pack(side="right")
-        tool(head, "+  Import GGUF", self.app.import_model, fg=ACCENT,
+        tk.Label(head, text="Choose a model", bg=bg, fg=INK, font=(BOLD, 16)).pack(side="left")
+        tool(head, "Download", lambda: self.app.show_models("hub"), self.app.icons["latest"],
+             fg=ACCENT, bold=True).pack(side="right")
+        tool(head, "+  Import GGUF", self.app.import_model, fg=QUIET,
              bold=True).pack(side="right", padx=5)
         if slots:
             visible = models[:slots]
@@ -2287,49 +2502,57 @@ class ModelShelf(tk.Frame):
                 columns.insert(0, ("File size", "size"))
             labels = tk.Frame(self, bg=bg)
             labels.pack(fill="x", padx=(14, 19), pady=(13, 3))
-            tk.Label(labels, text="Model", font=(UI, 10), bg=bg, fg=QUIET, anchor="w").grid(
+            tk.Label(labels, text="On this PC", font=(UI, 10), bg=bg, fg=QUIET, anchor="w").grid(
                 row=0, column=0, sticky="w")
             labels.columnconfigure(0, weight=1)
             for j, (title, _) in enumerate(columns, 1):
                 labels.columnconfigure(j, minsize=col_width)
                 tk.Label(labels, text=title, font=(UI, 10), bg=bg, fg=QUIET).grid(row=0, column=j, sticky="e")
             for model in visible:
-                self.model_row(model, model == selected, columns, col_width, available)
+                self.model_row(model, model == selected, columns, col_width, available, details)
         actions = tk.Frame(self, bg=bg)
         actions.pack(fill="x", pady=(9 if slots else 3, 0))
-        title = "Edit limits" if len(models) == slots else f"All models ({len(models)})"
+        title = "Manage models" if len(models) == slots else f"All models ({len(models)})"
         tool(actions, title, self.app.show_models, self.app.icons["cube"], fg=QUIET).pack(side="left")
         tool(actions, "Compare & benchmark  →", self.app.show_compare, fg=ACCENT,
              bold=True).pack(side="right")
 
-    def model_row(self, model, active, columns, col_width, available):
-        bg = "#41394f" if active else "#323136"
-        edge = "#9781bc" if active else "#46434b"
+    def model_row(self, model, active, columns, col_width, available, details):
+        bg = "#3b354b" if active else "#2e2e36"
+        edge = ACCENT if active else "#454550"
         row = Surface(self, bg, edge, 10)
         row.pack(fill="x", pady=3)
         content = tk.Frame(row, bg=bg, cursor="hand2")
         content.pack(fill="x", padx=(14, 19), pady=10)
         content.columnconfigure(0, weight=1)
-        name = model.name
-        if self.name_font.measure(name) > available:
-            while name and self.name_font.measure(name + "…") > available:
-                name = name[:-1]
-            name += "…"
+        warning = "Altered  ·  " if model.altered and not details else ""
+        name = warning + fit_name(model.name,self.name_font,available-8-self.name_font.measure(warning))
         def choose(event=None):
             if self.app.reading or self.app.busy or self.app.unsaved:
                 return
             if not active:
                 self.app.switch_model(model.name)
             self.app.input.focus_set()
-        btn = tool(content, ("◉   " if active else "○   ") + name, choose, fg="#e7dcfb" if active else INK,
+        btn = tool(content, ("◉   " if active else "○   ") + name, choose,
+                   fg="#ffcf82" if warning else "#e7dcfb" if active else INK,
                    hover="#4c435c" if active else "#413e46", bold=True, size=11, anchor="w", padx=0, pady=0)
         btn.grid(row=0, column=0, sticky="ew")
+        if details:
+            info = ["Text + images" if model.vision else "Text only"]
+            if model.name == self.app.library.default:
+                info.append("Default")
+            if model.altered:
+                info.insert(0, "Altered")
+            meta = tk.Label(content, text="   ·   ".join(info), font=(UI,10), bg=bg,width=1,
+                            fg="#ffcf82" if model.altered else QUIET, anchor="w")
+            meta.grid(row=1,column=0,sticky="ew",padx=(24,0))
+            meta.bind("<Button-1>", choose)
         for j, (_, field) in enumerate(columns, 1):
             content.columnconfigure(j, minsize=col_width)
             value = model_file_size(model) if field == "size" else f"{getattr(model, field):,}"
             label = tk.Label(content, text=value, font=self.numeric_font, bg=bg,
                              fg="#ffbcaa" if value == "Missing" else "#e8e0f4" if active else "#ccc6d2")
-            label.grid(row=0, column=j, sticky="e")
+            label.grid(row=0, column=j, rowspan=2 if details else 1, sticky="e")
             label.bind("<Button-1>", choose)
         content.bind("<Button-1>", choose)
         row.configure(cursor="hand2")
@@ -2339,124 +2562,323 @@ class ModelShelf(tk.Frame):
 
 
 class ModelManager:
-    BG = "#2b2a2e"
-    MUTED = "#b7b1bb"
+    BG = SHELL
+    PANEL = "#2e2e36"
+    TRACK = "#494753"
+    GREEN = "#9cdbbc"
+    AMBER = "#ffcf82"
+    RED = "#ffb4a1"
 
     def __init__(self, app):
         self.app, self.library = app, app.library
         self.library.reload()
-        self.win = win = app.dialog("Model Manager", 920)
-        win.geometry(f'{min(920,win.winfo_screenwidth()-50)}x{min(645,win.winfo_screenheight()-110)}')
-        win.minsize(740,535)
+        self.win = win = app.dialog("Models  ·  Relay", 992)
+        win.configure(bg=SHELL)
+        # Keep the two panes and their actions usable with larger Windows text.
+        self.scale = max(1,round(float(win.tk.call("tk","scaling"))*72/96,2))
+        available_w,available_h = win.winfo_screenwidth()-50,win.winfo_screenheight()-80
+        min_w = min(available_w,round(740*self.scale))
+        min_h = min(available_h,535+round(440*(self.scale-1)))
+        win.minsize(min_w,min_h)
+        win.geometry(f'{min(available_w,max(992,min_w))}x{min(available_h,max(668,min_h))}')
         win.protocol("WM_DELETE_WINDOW", self.close)
         win.bind("<Escape>", lambda e:self.close())
         self.events = queue.Queue()
         self.cancel = threading.Event()
         self.running = self.closing = self.exit_app = False
+        self.ready = False
         self.actions = []
         self.files = []
         self.vision_entry = None
-        self.status = tk.StringVar(value="Changes to limits take effect on the next reply.")
-        footer = self.row(win, "bottom")
-        self.done = app.small_button(footer,"Close",self.close)
+        self.list_font = tkfont.Font(family=UI,size=11)
+        self.title_font = tkfont.Font(family=BOLD,size=15)
+        self.status = tk.StringVar()
+        self.styles()
+        footer = tk.Frame(win,bg=RAIL)
+        footer.pack(side="bottom",fill="x")
+        track = tk.Frame(footer,bg=RULE,height=5)
+        track.pack(fill="x")
+        self.progress = tk.Frame(track,bg=ACCENT)
+        controls = tk.Frame(footer,bg=RAIL)
+        controls.pack(fill="x",padx=20,pady=8)
+        self.done = tool(controls,"Close",self.close,bold=True,padx=10)
         self.done.pack(side="right")
-        self.stop = app.small_button(footer,"Cancel",self.cancel_job)
-        self.stop.configure(state="disabled")
-        self.stop.pack(side="right",padx=8)
-        tk.Label(footer,textvariable=self.status,bg=self.BG,fg="#d7c4f3",anchor="w",justify="left",
-                 font=("Segoe UI",10),wraplength=535).pack(side="left",fill="x",expand=True)
+        self.stop = tool(controls,"Cancel",self.cancel_job,fg=self.RED,bold=True)
+        self.feedback = tk.Label(controls,textvariable=self.status,bg=RAIL,fg=QUIET,anchor="w",
+                                 justify="left",font=(UI,10))
+        self.feedback.pack(side="left",fill="x",expand=True)
+        self.feedback.bind("<Configure>",lambda e:self.feedback.configure(wraplength=max(300,e.width-10)))
         self.tabs = ttk.Notebook(win,style="Dialog.TNotebook")
-        self.tabs.pack(fill="both",expand=True,padx=8,pady=(12,0))
-        self.local,self.hub,self.tests = [tk.Frame(self.tabs,bg=self.BG) for _ in range(3)]
-        for page,label in zip((self.local,self.hub,self.tests),("My models","Download","Compare & benchmark")):
-            self.tabs.add(page,text=label)
+        self.tabs.pack(fill="both",expand=True,padx=18,pady=(14,10))
+        self.local,self.hub,self.tests = [tk.Frame(self.tabs,bg=SHELL) for _ in range(3)]
+        for page,label,icon in ((self.local,"My models","cube"),(self.hub,"Download","latest"),
+                                (self.tests,"Compare & benchmark","meter")):
+            self.tabs.add(page,text="  "+label,image=app.icons[icon],compound="left")
         self.build_local()
         self.build_hub()
         self.build_tests()
         self.refresh(app.choices.get())
+        self.tabs.bind("<<NotebookTabChanged>>", self.tab_changed)
+        win.bind("<Control-f>",self.focus_search)
         self.timer = win.after(80,self.poll)
 
-    def row(self,parent,side="top"):
-        frame = tk.Frame(parent,bg=self.BG)
-        frame.pack(side=side,fill="x",padx=18,pady=7)
-        return frame
+    def styles(self):
+        style = ttk.Style(self.win)
+        style.configure("Models.Treeview",background=self.PANEL,fieldbackground=self.PANEL,
+                        foreground=INK,borderwidth=0,font=self.list_font,rowheight=round(41*self.scale),
+                        bordercolor=self.PANEL,lightcolor=self.PANEL,darkcolor=self.PANEL)
+        style.map("Models.Treeview",background=[("selected","#49405e")],foreground=[("selected","#f4edff")])
+        style.configure("Models.Treeview.Heading",background=RAIL,foreground=QUIET,font=(BOLD,10),
+                        lightcolor=RAIL,darkcolor=RAIL,bordercolor=RAIL,padding=(6,7))
 
-    def text(self,parent,text="",var=None):
-        tk.Label(parent,text=text,textvariable=var,bg=self.BG,fg=self.MUTED,anchor="w",justify="left",
-                 wraplength=675,font=("Segoe UI",10)).pack(fill="x",pady=2)
+    def tab_changed(self,event=None):
+        if self.ready:
+            self.ready = False
+            return
+        if not self.running:
+            hints = {str(self.local):"Limits apply to the next reply. Use in chat also saves your changes.",
+                     str(self.hub):"Review the model page and license before downloading.",
+                     str(self.tests):"Tests run one at a time. Chat history and attachments stay out of the comparison."}
+            self.status.set(hints.get(self.tabs.select(),""))
+            self.feedback.configure(fg=QUIET)
+
+    def focus_search(self,event=None):
+        target = self.tabs.select()
+        if target in (str(self.hub),str(self.local)):
+            field = self.link if target==str(self.hub) else self.search
+            field.focus_set()
+            field.selection_range(0,"end")
+            return "break"
+
+    def text(self,parent,text="",var=None,*,size=10,color=QUIET,bold=False,wrap=False):
+        label = tk.Label(parent,text=text,textvariable=var,bg=parent["bg"],fg=color,anchor="w",
+                         justify="left",font=(BOLD if bold else UI,size),width=1)
+        label.pack(fill="x",pady=2)
+        if wrap:
+            label.bind("<Configure>",lambda e:label.configure(wraplength=max(110,e.width-6)))
+        return label
 
     def button(self,parent,label,fn,primary=False,side="left"):
-        b = self.app.button(parent,label,fn,primary)
-        b.configure(padx=11,pady=6)
-        b.pack(side=side,padx=(0,6))
+        b = action_button(parent,label,fn,primary,side)
         self.actions.append(b)
         return b
 
+    entry = staticmethod(field_entry)
+
+    def table(self,parent,columns,*,library=False):
+        frame = tk.Frame(parent,bg=self.PANEL)
+        frame.pack(fill="both",expand=True)
+        table = ttk.Treeview(frame,columns=[key for key,_,_ in columns],style="Models.Treeview",
+                             selectmode="browse",show="tree" if library else "headings",height=1)
+        table.bind("<ButtonPress-1>",lambda e:"break" if self.running else None)
+        table.bind("<KeyPress>",lambda e:"break" if self.running and e.keysym not in ("Escape","Tab") else None)
+        if library:
+            table.column("#0",width=120,minwidth=80)
+        for key,label,width in columns:
+            table.heading(key,text=label,anchor="w")
+            table.column(key,width=round(width*self.scale),minwidth=70,stretch=key=="GGUF file",anchor="w")
+        bar = ttk.Scrollbar(frame,orient="vertical",command=table.yview)
+        table.configure(yscrollcommand=bar.set)
+        bar.pack(side="right",fill="y")
+        table.pack(fill="both",expand=True)
+        return table
+
+    def panel(self,parent,col,padx=16):
+        card = Surface(parent,self.PANEL,"#41414c",14)
+        card.grid(row=0,column=col,sticky="nsew",padx=(0,7) if col==0 else (7,0))
+        card.pack_propagate(False)
+        body = tk.Frame(card,bg=self.PANEL)
+        body.pack(fill="both",expand=True,padx=padx,pady=14)
+        return body
+
     def build_local(self):
-        bar = self.row(self.local)
         self.item = None
-        self.button(bar,"Import GGUF",self.import_file)
-        self.vision_button = self.button(bar,"Add vision file",self.vision_file)
-        self.button(bar,"Unload",self.unload)
-        self.button(bar,"Hide model",self.hide)
-        self.button(bar,"Use in chat",self.use,True,"right")
-        self.button(bar,"Set default",self.make_default,False,"right")
-        info = self.row(self.local,"bottom")
-        self.estimate = tk.StringVar()
-        self.location = tk.StringVar()
-        self.text(info,var=self.estimate)
-        self.text(info,var=self.location)
-        options = self.row(self.local,"bottom")
-        self.context, self.reply = tk.StringVar(),tk.StringVar()
-        for label,var in (("Context",self.context),("Max reply",self.reply)):
-            tk.Label(options,text=label,bg=self.BG,fg="white",font=("Segoe UI",11)).pack(side="left")
-            tk.Entry(options,textvariable=var,width=9,justify="center",font=("Consolas",12),bg="#403d44",
-                     fg="white",insertbackground="white",bd=0).pack(side="left",padx=(6,18),ipady=6)
-            var.trace_add("write",self.describe)
-        self.button(options,"Save limits",self.save,True)
-        self.button(options,"Reset fields",self.reset_limits)
-        self.tree=self.app.table(self.local,[("Model",212),("Format",80),("File",75),("Context",80),
-                                             ("Reply",65),("Input",65),("Images",62),("Default",68),("Notes",64)])
+        self.local.rowconfigure(0,weight=1)
+        self.local.columnconfigure(0,weight=4,uniform="library")
+        self.local.columnconfigure(1,weight=5,uniform="library")
+        self.local.configure(pady=9)
+        left = self.panel(self.local,0,12)
+        header = tk.Frame(left,bg=self.PANEL)
+        header.pack(fill="x",pady=(0,12))
+        self.button(header,"+  Import GGUF",self.import_file,False,"right")
+        self.count = tk.Label(header,font=(BOLD,14),fg=INK,bg=self.PANEL,anchor="w")
+        self.count.pack(side="left")
+        search = tk.Frame(left,bg=self.PANEL)
+        search.pack(fill="x",pady=(0,8))
+        self.query = tk.StringVar()
+        self.search = self.entry(search,self.query,"Search models")
+        watch_field(self.search,self.query,self.filter_models)
+        self.search.bind("<Down>",self.focus_list)
+        self.search.bind("<Return>",lambda e:self.use() if not self.running else None)
+        bar = tk.Frame(left,bg=self.PANEL)
+        bar.pack(side="bottom",fill="x",pady=(8,0))
+        self.unload_button = self.button(bar,"Unload",self.unload)
+        self.hide_button = self.button(bar,"Hide model",self.hide,False,"right")
+        self.model_warning = tk.Label(left,bg=self.PANEL,fg=self.AMBER,font=(UI,10),
+                                      justify="left",anchor="w",width=1)
+        self.model_warning.bind("<Configure>",lambda e:self.model_warning.configure(wraplength=max(150,e.width-4)))
+        self.tree = self.table(left,[("Notes","Notes",74),("Size","Size",79)],library=True)
+        self.tree.bind("<Configure>",self.fit_library)
+        self.tree.tag_configure("altered",foreground=self.AMBER)
         self.tree.bind("<<TreeviewSelect>>",self.select)
-        self.tree.bind("<Double-1>",lambda e:self.use() if not self.running else None)
+        self.tree.bind("<Double-1>",lambda e:self.use() if self.tree.identify_row(e.y) else None)
+        self.tree.bind("<Return>",lambda e:self.use())
+        self.empty_list = tk.Label(self.tree,bg=self.PANEL,fg=QUIET,font=(UI,11))
+
+        self.detail = body = self.panel(self.local,1,18)
+        self.blank = tk.Frame(body.master,bg=self.PANEL)
+        self.blank_title = self.text(self.blank,size=16,color=INK,bold=True)
+        self.blank_hint = self.text(self.blank,wrap=True)
+        begin = tk.Frame(self.blank,bg=self.PANEL)
+        begin.pack(fill="x",pady=(16,0))
+        self.button(begin,"Browse downloads",lambda:self.tabs.select(self.hub),True)
+        bar = tk.Frame(body,bg=self.PANEL)
+        bar.pack(side="bottom",fill="x",pady=(9,0))
+        self.button(bar,"Use in chat",self.use,True,"right")
+        self.default_button = self.button(bar,"Set default",self.make_default,False,"right")
+        self.name = self.text(body,size=15,color=INK,bold=True)
+        self.name.configure(font=self.title_font)
+        self.name.bind("<Configure>",self.fit_title)
+        self.meta = self.text(body)
+        self.location = tk.StringVar()
+        self.model_tools = tk.Frame(body,bg=self.PANEL)
+        self.model_tools.pack(fill="x",pady=(3,6))
+        self.vision_button = self.button(self.model_tools,"Add vision file",self.vision_file)
+        self.button(self.model_tools,"File details",self.file_details)
+        tk.Frame(body,height=1,bg=self.TRACK).pack(fill="x",pady=6)
+        self.context, self.reply = tk.StringVar(),tk.StringVar()
+        fields = tk.Frame(body,bg=self.PANEL)
+        fields.pack(fill="x",pady=(2,10))
+        for i,(label,var) in enumerate((("Context",self.context),("Max reply",self.reply))):
+            fields.columnconfigure(i,weight=1,uniform="limits")
+            cell = tk.Frame(fields,bg=self.PANEL)
+            cell.grid(row=0,column=i,sticky="ew",padx=(0,6) if not i else (6,0))
+            self.text(cell,label,color=INK,bold=True)
+            self.actions.append(self.entry(cell,var,numeric=True))
+            watch_field(cell,var,self.describe)
+        self.budget = tk.Canvas(body,height=6,highlightthickness=0,bg=self.TRACK)
+        self.budget.pack(fill="x",pady=(1,4))
+        self.budget.bind("<Configure>",self.draw_budget)
+        self.budget_text = self.text(body,color=ACCENT,bold=True)
+        self.estimate = tk.StringVar()
+        self.estimate_label = self.text(body,var=self.estimate,wrap=True)
+        options = tk.Frame(body,bg=self.PANEL)
+        options.pack(fill="x",pady=(8,0))
+        self.save_limits = self.button(options,"Save limits",self.save)
+        self.button(options,"Reset fields",self.reset_limits)
+
+    def focus_list(self,event=None):
+        if self.item:
+            self.tree.focus_set()
+        return "break"
+
+    def file_details(self):
+        if self.item:
+            messagebox.showinfo("Model files",f"{self.item.name}\n{self.item.architecture}  ·  "
+                                f"{self.item.native:,} native context\n\n{self.location.get()}\n\n"
+                                f"Model SHA-256\n{self.item.sha256}",parent=self.win)
 
     def refresh(self,name):
         models = self.library.models
-        self.tree.delete(*self.tree.get_children())
-        for i,cfg in enumerate(models.values()):
-            size = model_file_size(cfg)
-            self.tree.insert("","end",iid=str(i),values=(cfg.name,cfg.architecture,size,
-                             f"{cfg.context:,}",f"{cfg.reply:,}",f"{cfg.inputs:,}","Yes" if cfg.vision else "",
-                             "Yes" if cfg.name==self.library.default else "","Altered" if cfg.altered else ""))
         pair = list(models)
         if name in models:
             pair.remove(name)
-            pair.insert(0, name)
-        for i, choice in enumerate(self.pickers):
+            pair.insert(0,name)
+        for i,choice in enumerate(self.pickers):
             choice.configure(values=list(models))
             choice.set(pair[i % len(pair)] if pair else "")
         self.app.refresh_choices()
-        if not models:
+        self.sizes = {m.name:model_file_size(m) for m in models.values()}
+        if self.query.get() and (name not in models or not self.matches(models[name])):
+            self.query.set("")
+        self.filter_models(prefer=name if name in models else self.library.default)
+
+    def matches(self,cfg):
+        return self.query.get().casefold().strip() in (cfg.name+" "+cfg.architecture).casefold()
+
+    def fit_title(self,event=None):
+        if self.item:
+            self.name.configure(text=fit_name(self.item.name,self.title_font,self.name.winfo_width()-6))
+
+    def fit_library(self,event=None):
+        # Tk updates stretchable column widths after the Configure callback.
+        width = self.tree.winfo_width()-round(79*self.scale)-56
+        models = list(self.library.models)
+        for iid in self.tree.get_children():
+            self.tree.item(iid,text="  "+fit_name(models[int(iid)],self.list_font,width))
+
+    def filter_models(self,*args,prefer=None):
+        models = self.library.models
+        refreshing = prefer is not None
+        prefer = prefer or (self.item.name if self.item else self.library.default)
+        self.tree.delete(*self.tree.get_children())
+        selected = None
+        altered = False
+        for i,cfg in enumerate(models.values()):
+            if not self.matches(cfg):
+                continue
+            note = "Altered" if cfg.altered else ""
+            altered |= cfg.altered
+            icon = "pin" if cfg.name==self.library.default else "cube"
+            self.tree.insert("","end",iid=str(i),text="  "+cfg.name,image=self.app.icons[icon],
+                             values=(note,self.sizes[cfg.name]),tags=("altered",) if note else ())
+            if cfg.name==prefer:
+                selected = str(i)
+        self.tree.configure(displaycolumns=("Notes",) if altered else ("Size",))
+        self.fit_library()
+        rows = self.tree.get_children()
+        self.count.configure(text=f"Library  ·  {len(rows)}")
+        self.unload_button.configure(state="normal" if models and not self.running else "disabled")
+        self.hide_button.configure(state="normal" if rows and not self.running else "disabled")
+        if rows:
+            self.empty_list.place_forget()
+            self.blank.place_forget()
+            self.detail.pack(fill="both",expand=True,padx=18,pady=14)
+            iid = selected or rows[0]
+            self.tree.selection_set(iid)
+            self.tree.focus(iid)
+            self.tree.see(iid)
+            if refreshing or selected is None or self.item is None:
+                self.select()
+        else:
             self.item = None
-            self.context.set("")
-            self.reply.set("")
+            self.model_warning.pack_forget()
+            self.detail.pack_forget()
+            self.blank.place(relx=.5,rely=.5,relwidth=.86,anchor="center")
+            self.empty_list.configure(text="No matches" if models else "No models yet")
+            self.blank_title.configure(text="No matching models" if models else "Add a local model")
+            self.blank_hint.configure(text="Try a different name or clear your search." if models else
+                                     "Import a GGUF file or choose a model tested with Relay.")
+            self.empty_list.place(relx=.5,rely=.4,anchor="center")
             self.location.set("")
-            self.estimate.set("Import a trusted GGUF file or choose Download to add a local model.")
-            return
-        iid = str(list(models).index(name if name in models else self.library.default))
-        self.tree.selection_set(iid)
-        self.tree.see(iid)
-        self.select()
 
     def select(self,event=None):
         if not self.tree.selection():
             return
-        self.item = list(self.library.models.values())[int(self.tree.selection()[0])]
-        self.context.set(str(self.item.context))
-        self.reply.set(str(self.item.reply))
-        self.location.set((ALTERED_NOTICE + "\n" if self.item.altered else "") + "File   " + self.item.path
-                          + ("\nVision file   " + self.item.vision if self.item.vision else ""))
-        self.vision_button.configure(text="Remove vision file" if self.item.vision else "Add vision file")
+        item = list(self.library.models.values())[int(self.tree.selection()[0])]
+        if event is not None and self.item == item:
+            return
+        self.item = item
+        default = item.name == self.library.default
+        self.fit_title()
+        attrs = [self.sizes[item.name], "Text + images" if item.vision else "Text only"]
+        if default:
+            attrs.append("Default")
+        self.meta.configure(text="   ·   ".join(attrs),fg=self.RED if attrs[0]=="Missing" else QUIET)
+        if default:
+            self.default_button.master.pack_forget()
+        else:
+            self.default_button.master.pack(side="right",padx=(6,0))
+        self.location.set((ALTERED_NOTICE + "\n\n" if item.altered else "") + "File\n" + item.path
+                          + ("\n\nVision file\n" + item.vision if item.vision else ""))
+        if item.altered:
+            self.model_warning.configure(text=ALTERED_NOTICE)
+            self.model_warning.pack(side="bottom",fill="x",pady=4,before=self.tree.master)
+        else:
+            self.model_warning.pack_forget()
+        self.vision_button.configure(text="Remove vision file" if item.vision else "Add vision file")
+        self.context.set(str(item.context))
+        self.reply.set(str(item.reply))
 
     def configured(self):
         if self.item is None:
@@ -2465,19 +2887,37 @@ class ModelManager:
             raise ValueError("Enter whole numbers in both fields.")
         return self.item.limits(self.context.get(),self.reply.get())
 
-    def describe(self,*args):
+    def draw_budget(self,event=None):
+        self.budget.delete("all")
         try:
             cfg = self.configured()
+        except ValueError:
+            return
+        w = self.budget.winfo_width()
+        cut = round(w*cfg.inputs/cfg.context)
+        self.budget.create_rectangle(0,0,cut,6,width=0,fill=ACCENT)
+        self.budget.create_rectangle(cut+2,0,w,6,width=0,fill=self.GREEN)
+
+    def describe(self,*args):
+        self.draw_budget()
+        try:
+            cfg = self.configured()
+            self.budget_text.configure(text=f"{cfg.inputs:,} input   +   {cfg.reply:,} reply   =   {cfg.context:,} tokens")
             gib = (Path(cfg.path).stat().st_size + cfg.cache_bytes*cfg.context)/2**30 + .75
             if cfg.vision:
                 gib += (Path(cfg.vision).stat().st_size + images.GPU_ROOM/2)/2**30
             total = self.app.dashboard.stats[3]
-            caution = "   ·   May exceed VRAM" if total and gib > total else ""
-            self.estimate.set(f"{cfg.inputs:,} input tokens   ·   Native context {cfg.native:,}   ·   "
-                              f"Estimated VRAM ~{gib:.1f} GiB{' with images' if cfg.vision else ''}{caution}\n"
-                              "Context includes the reply. Larger windows use more memory. Estimates vary by architecture.")
-        except (ValueError,OSError) as exc:
-            self.estimate.set(str(exc)[:170])
+            tight = total and gib > total
+            self.estimate_label.configure(fg=self.AMBER if tight else QUIET)
+            self.estimate.set(f"~{gib:.1f} GiB VRAM   ·   " + ("May exceed VRAM" if tight
+                              else f"{cfg.native:,} native context"))
+        except ValueError as exc:
+            self.budget_text.configure(text="")
+            self.estimate_label.configure(fg=self.RED)
+            self.estimate.set(str(exc)[:140])
+        except OSError:
+            self.estimate_label.configure(fg=self.RED)
+            self.estimate.set("File unavailable. Check the paths in File details.")
 
     def reset_limits(self):
         if self.item is None:
@@ -2501,6 +2941,8 @@ class ModelManager:
         return True
 
     def use(self):
+        if self.running:
+            return
         if self.save():
             self.app.switch_model(self.item.name)
             self.close()
@@ -2541,51 +2983,135 @@ class ModelManager:
 
     def build_hub(self):
         self.wanted = ""
-        box = self.row(self.hub)
-        self.heading(box,"Tested with Relay")
-        cards = tk.Frame(box,bg=self.BG)
-        cards.pack(fill="x")
-        for i,model in enumerate(TESTED):
-            card = self.app.button(cards,f"{model.label}\n{model.size/2**30:.1f} GiB with images",
-                                   lambda m=model:self.choose(m.repo))
-            card.configure(justify="left",anchor="w",padx=12,pady=6,font=("Segoe UI",10))
-            cards.columnconfigure(i,weight=1,uniform="card")
-            card.grid(row=0,column=i,sticky="ew",padx=(0 if i==0 else 8,0))
-            self.actions.append(card)
-        box = self.row(self.hub)
-        self.heading(box,"Add any other model")
-        self.text(box,"Paste a Hugging Face link, or type owner/name. Relay lists the files and picks one for you.")
-        bar = tk.Frame(box,bg=self.BG)
-        bar.pack(fill="x",pady=(4,0))
-        self.button(bar,"Find files",self.browse,True,"right")
-        self.button(bar,"Model page",self.model_page,False,"right")
+        self.with_images = tk.BooleanVar(value=True)
         self.repo = tk.StringVar()
-        self.link = tk.Entry(bar,textvariable=self.repo,font=("Segoe UI",11),bg="#403d44",fg="white",
-                             insertbackground="white",relief="flat",bd=7)
-        self.link.pack(fill="x",expand=True,padx=(0,10),side="left")
+        controls = tk.Frame(self.hub,bg=SHELL)
+        controls.pack(fill="x",pady=(15,12))
+        self.button(controls,"Find files",self.browse,True,"right")
+        self.button(controls,"Model page ↗",self.model_page,False,"right")
+        self.link = self.entry(controls,self.repo,"Hugging Face link or owner/name")
         self.link.bind("<Return>",lambda e:self.browse())
         self.link.bind("<<Paste>>",self.pasted)
-        bar = self.row(self.hub,"bottom")
-        self.button(bar,"Download selected",self.download,True,"right").pack_configure(anchor="s")
-        self.remote_info = tk.StringVar(value="Review the source and its license before downloading.")
-        self.with_images = tk.BooleanVar(value=True)
-        self.image_choice = tk.Checkbutton(bar,variable=self.with_images,bg=self.BG,fg="white",activebackground=self.BG,
-                                           activeforeground="white",selectcolor="#4a464e",font=("Segoe UI",10),
-                                           command=self.describe_file)
-        self.warning = tk.Label(bar,bg=self.BG,anchor="w",justify="left",wraplength=520,font=("Segoe UI Semibold",10))
-        self.text(bar,var=self.remote_info)
-        self.remote = self.app.table(self.hub,[("GGUF file",365),("Download",110),("GPU memory*",170)])
-        self.remote.bind("<<TreeviewSelect>>",self.describe_file)
+        watch_field(self.link,self.repo,self.reset_results)
+        self.actions.append(self.link)
 
-    def heading(self,parent,text):
-        tk.Label(parent,text=text,bg=self.BG,fg="white",anchor="w",font=("Segoe UI Semibold",12)).pack(fill="x",pady=(0,3))
+        self.catalog = catalog = tk.Frame(self.hub,bg=SHELL)
+        catalog.pack(fill="both",expand=True)
+        self.text(catalog,"Tested with Relay",size=16,color=INK,bold=True)
+        self.text(catalog,"Choose a model to see its files. Sizes include image support.")
+        grid = tk.Frame(catalog,bg=SHELL)
+        grid.pack(fill="both",expand=True,pady=(8,4))
+        for i,model in enumerate(TESTED):
+            grid.columnconfigure(i%2,weight=1,uniform="card")
+            grid.rowconfigure(i//2,weight=1,uniform="row")
+            card = Surface(grid,self.PANEL,"#484750",14)
+            card.grid(row=i//2,column=i%2,sticky="nsew",padx=(0,7) if not i%2 else (7,0),pady=6)
+            self.tested_card(card,model)
+        self.text(catalog,"GPU memory estimates assume a 4,096-token context. Actual use varies by model.")
+
+        self.results = tk.Frame(self.hub,bg=SHELL)
+        self.results.columnconfigure(0,weight=1)
+        self.results.columnconfigure(1,minsize=round(300*self.scale))
+        self.results.rowconfigure(0,weight=1)
+        left = self.panel(self.results,0,10)
+        head = tk.Frame(left,bg=self.PANEL)
+        head.pack(fill="x",pady=(0,8))
+        self.back = tool(head,"‹  Tested models",self.reset_search,fg=ACCENT,bold=True)
+        self.back.pack(side="left")
+        self.actions.append(self.back)
+        self.file_count = tk.Label(head,bg=self.PANEL,fg=QUIET,font=(UI,10))
+        self.file_count.pack(side="right",padx=6)
+        self.warning = tk.Label(left,bg=self.PANEL,anchor="w",justify="left",width=1,font=(BOLD,10))
+        self.warning.bind("<Configure>",lambda e:self.warning.configure(wraplength=max(180,e.width-6)))
+        self.remote = self.table(left,[("GGUF file","GGUF file",120),("Download","Size",85),
+                                      ("GPU memory*","Est. VRAM",145)])
+        self.remote.bind("<<TreeviewSelect>>",self.describe_file)
+        self.remote.bind("<Configure>",self.fit_files)
+
+        right = self.panel(self.results,1)
+        self.remote_info = tk.StringVar()
+        self.total = self.text(right,size=17,color=INK,bold=True)
+        self.file_label = self.text(right,wrap=True)
+        self.image_choice = tk.Checkbutton(right,variable=self.with_images,bg=self.PANEL,fg=INK,
+                                           activebackground=self.PANEL,activeforeground=INK,disabledforeground=QUIET,
+                                           selectcolor=RAIL,
+                                           font=(UI,10),cursor="hand2",command=self.describe_file)
+        self.actions.append(self.image_choice)
+        self.divider = tk.Frame(right,height=1,bg=self.TRACK)
+        self.divider.pack(fill="x",pady=9)
+        self.fit = self.text(right,bold=True)
+        self.gpu_bar = tk.Canvas(right,bg=self.TRACK,height=6,highlightthickness=0)
+        self.gpu_bar.pack(fill="x",pady=(4,5))
+        self.gpu_bar.bind("<Configure>",self.draw_memory)
+        self.gpu_note = self.text(right)
+        self.text(right,var=self.remote_info,wrap=True)
+        actions = tk.Frame(right,bg=self.PANEL)
+        actions.pack(side="bottom",fill="x",pady=(6,0))
+        self.get_file = self.button(actions,"Download selected",self.download,True)
+        self.get_file.master.pack_configure(fill="x",expand=True,padx=0)
+        self.get_file.pack_configure(fill="x")
+        self.get_file.configure(state="disabled")
+
+    def tested_card(self,card,model):
+        total = self.app.dashboard.stats[3]
+        size = model.size/2**30
+        fit = gpu_fit(size+1.25,total)
+        card.configure(cursor="hand2")
+        body = tk.Frame(card,bg=self.PANEL)
+        body.place(relx=.5,rely=.5,relwidth=1,width=-36,anchor="center")
+        top = tk.Frame(body,bg=self.PANEL)
+        top.pack(fill="x")
+        go = tool(top,"View files  ›",lambda:self.choose(model.repo),fg=ACCENT,bold=True,padx=1)
+        go.pack(side="right")
+        self.actions.append(go)
+        title = tk.Label(top,text=model.label,font=(BOLD,14),fg=INK,bg=self.PANEL,anchor="w")
+        title.pack(side="left")
+        publisher = self.text(body,model.repo)
+        info = tk.Frame(body,bg=self.PANEL)
+        info.pack(fill="x",pady=(10,0))
+        size_label = tk.Label(info,text=f"{size:.1f} GiB",fg=INK,bg=self.PANEL,font=(BOLD,11))
+        size_label.pack(side="left")
+        fit_label = tk.Label(info,text=f"~{size+1.25:.1f} GiB VRAM" + (f"   ·   {fit}" if fit else ""),
+                             font=(UI,10),bg=self.PANEL,fg=self.fit_color(fit))
+        fit_label.pack(side="right")
+        track = tk.Frame(body,bg=self.TRACK,height=5)
+        fill = tk.Frame(track,bg=self.fit_color(fit))
+        if total:
+            track.pack(fill="x",pady=(6,0))
+            fill.place(relwidth=min(1,(size+1.25)/total),relheight=1)
+        for widget in (card,body,top,title,publisher,info,size_label,fit_label,track,fill):
+            widget.bind("<ButtonRelease-1>",lambda e:go.invoke())
+        card.bind("<Enter>",lambda e:card.paint(self.PANEL,ACCENT))
+        card.bind("<Leave>",lambda e:card.paint(self.PANEL,"#484750"))
+
+    def fit_color(self,fit):
+        return {"Fits":self.GREEN,"Tight fit":self.AMBER,"Too big":self.RED}.get(fit,QUIET)
+
+    def reset_results(self,*args):
+        # An edited address must never leave a previous file ready to download.
+        self.files = []
+        self.remote.delete(*self.remote.get_children())
+        self.warning.pack_forget()
+        self.image_choice.pack_forget()
+        self.get_file.configure(state="disabled")
+        self.results.pack_forget()
+        self.catalog.pack(fill="both",expand=True)
+        self.remote_info.set("")
+        self.tab_changed()
+
+    def reset_search(self):
+        self.repo.set("")
+        self.link.focus_set()
 
     def choose(self,repo):
-        self.repo.set(repo)
-        self.browse()
+        if not self.running:
+            self.repo.set(repo)
+            self.browse()
 
     def pasted(self,event=None):
         """A pasted link replaces what was in the box and is looked up straight away."""
+        if self.running:
+            return "break"
         try:
             text = self.win.clipboard_get().strip()
         except tk.TclError:
@@ -2607,19 +3133,13 @@ class ModelManager:
     def browse(self):
         if self.running:
             return
-        # Clear the last list first, so a mistyped link cannot leave another model selected.
-        self.files = []
-        self.remote.delete(*self.remote.get_children())
-        self.image_choice.pack_forget()
-        self.warning.pack_forget()
-        self.remote_info.set("Review the source and its license before downloading.")
+        self.reset_results()
         try:
             repo,wanted = model_link(self.repo.get())
         except ValueError as exc:
             self.status.set(str(exc))
             return
         self.wanted = wanted
-        self.remote_info.set("Looking up public weights and published checksums…")
         self.start("list",lambda:hub_files(repo,wanted))
 
     def memory(self,item):
@@ -2628,82 +3148,104 @@ class ModelManager:
         gib = (item["size"]+(extra["size"] if extra else 0))/2**30+1.25
         return gib, gpu_fit(gib,self.app.dashboard.stats[3])
 
+    def draw_memory(self,event=None):
+        self.gpu_bar.delete("all")
+        total = self.app.dashboard.stats[3]
+        if self.remote.selection() and total:
+            gib,fit = self.memory(self.files[int(self.remote.selection()[0])])
+            end = min(1,gib/total)*self.gpu_bar.winfo_width()
+            self.gpu_bar.create_rectangle(0,0,end,6,width=0,fill=self.fit_color(fit))
+
+    def fit_files(self,event=None):
+        # The details pane always shows the selected file's VRAM estimate.
+        # On small screens use the extra column space to identify the file.
+        wide = self.remote.winfo_width() >= 495*self.scale
+        self.remote.configure(displaycolumns="#all" if wide else ("GGUF file","Download"))
+        width = self.remote.winfo_width()-round((230 if wide else 85)*self.scale)-18
+        for iid in self.remote.get_children():
+            name = self.files[int(iid)]["name"]
+            self.remote.set(iid,"GGUF file",fit_name(name,self.list_font,width))
+
     def describe_file(self,event=None):
         for iid in self.remote.get_children():
             gib,fit = self.memory(self.files[int(iid)])
-            self.remote.set(iid,"GPU memory*",f"~{gib:.1f} GiB"+(f"   ·   {fit}" if fit else ""))
+            self.remote.set(iid,"GPU memory*",f"~{gib:.1f} GiB"+(f"  ·  {fit}" if fit else ""))
         if not self.remote.selection():
+            self.get_file.configure(state="disabled")
             return
         item = self.files[int(self.remote.selection()[0])]
-        tested = next((model for model in TESTED if model.repo==item["repo"]),None)
-        about = [item["repo"],f'SHA-256 {item["sha256"][:16]}…']
-        if tested and tested.sha256==item["sha256"]:
-            about.insert(1,"Tested with Relay")
-        note = "*Rough estimate at 4,096 tokens of context."
-        if self.memory(item)[1]=="Too big":
-            note += " Too big for your graphics card, so replies would be slow."
-        self.remote_info.set("   ·   ".join(about)+"\n"+note)
+        tested = any(m.repo==item["repo"] and m.sha256==item["sha256"] for m in TESTED)
+        self.remote_info.set(("Tested with Relay\n" if tested else "") + f'SHA-256  {item["sha256"][:16]}…')
+        self.file_label.configure(text=fit_name(item["name"],self.list_font,round(430*self.scale)))
         self.image_choice.pack_forget()
         self.warning.pack_forget()
         if item["problem"] or item["altered"]:
-            self.warning.configure(text=item["problem"] or ALTERED_NOTICE,fg="#ffbcaa" if item["problem"] else "#ffcf82")
-            self.warning.pack(anchor="w",pady=(2,0))
+            self.warning.configure(text=item["problem"] or ALTERED_NOTICE,fg=self.RED if item["problem"] else self.AMBER)
+            self.warning.pack(side="bottom",fill="x",pady=(8,0),before=self.remote.master)
         if item.get("vision"):
-            self.image_choice.configure(text=f'Include image support ({item["vision"]["size"]/2**30:.2f} GiB more)')
-            self.image_choice.pack(anchor="w")
+            self.image_choice.configure(text=f'Include image support (+{item["vision"]["size"]/2**30:.2f} GiB)')
+            self.image_choice.pack(anchor="w",before=self.divider,pady=(5,0))
+        extra = item.get("vision") if self.with_images.get() else None
+        size = item["size"] + (extra["size"] if extra else 0)
+        self.total.configure(text=f"{size/2**30:.2f} GiB total")
+        gib,fit = self.memory(item)
+        total = self.app.dashboard.stats[3]
+        self.fit.configure(text=f"~{gib:.1f} GiB VRAM" + (f"   ·   {fit}" if fit else ""),fg=self.fit_color(fit))
+        self.gpu_note.configure(text=(f"{total:g} GiB GPU   ·   " if total else "")+"4,096-token context")
+        self.draw_memory()
+        self.get_file.configure(state="disabled" if self.running else "normal")
 
     def download(self):
-        if not self.remote.selection():
-            self.status.set("Choose a tested model or paste a link first.")
+        if self.running or not self.remote.selection():
             return
-        self.checked=self.files[int(self.remote.selection()[0])]
+        self.checked = self.files[int(self.remote.selection()[0])]
+        self.vision_entry = self.checked.get("vision") if self.with_images.get() else None
         self.start("check",lambda:check_remote(self.checked,self.report,self.cancel))
 
     def confirm(self,problem,altered):
         """Continue a download once the runtime has judged the start of the file."""
-        item=self.checked
+        item = self.checked
         item.update(problem=problem,altered=altered)
         self.describe_file()
         if problem:
             self.status.set("Nothing was downloaded.")
             return
-        self.status.set("Relay can run this model.")
-        self.vision_entry=item.get("vision") if self.with_images.get() else None
-        extra=self.vision_entry
-        size=(item["size"]+(extra["size"] if extra else 0))/2**30
+        extra = self.vision_entry
+        self.transfer_size = item["size"]+(extra["size"] if extra else 0)
+        self.status.set("Review the source and its license before downloading.")
         if messagebox.askyesno("Download model",f'{item["repo"]}\n{item["name"]}\n'
                 +(f'{extra["name"]}\n' if extra else "")+(f'\n{ALTERED_NOTICE}\n' if item["altered"] else "")+
-                f'\nDownload {size:.2f} GiB, verify it and add it to My models?\n'
+                f'\nDownload {self.transfer_size/2**30:.2f} GiB, verify it and add it to My models?\n'
                 "Use only models you trust and review the repository license.",parent=self.win):
             self.start("download",lambda:download_model(item,self.report,self.cancel))
 
     def build_tests(self):
-        box = self.row(self.tests)
-        self.text(box,"Tests run one model at a time on the same prompt. No chat history or attachments are used or saved.")
-        self.question = tk.Text(box,height=3,wrap="word",bg="#403d44",fg="white",insertbackground="white",
-                                bd=0,padx=10,pady=8,font=self.app.reply.body)
-        self.question.pack(fill="x",pady=(5,0))
+        box = panel(self.tests,padx=0,pady=(11,8),inset=10,expand=False,fill=RAIL)
+        self.question = tk.Text(box,height=3,width=1,wrap="word",bg=RAIL,fg=INK,insertbackground=INK,
+                                bd=0,padx=6,pady=4,font=(UI,11),undo=True,highlightthickness=0)
+        self.question.pack(fill="x")
         self.question.insert("1.0","Explain why leaves change color in three sentences.")
         self.app.bind_clipboard(self.question)
-        bar = self.row(self.tests)
+        bar = strip(self.tests,padx=0,pady=(0,9))
         self.button(bar,"Compare answers",lambda:self.run_pair(False),True)
         self.button(bar,"Benchmark speed",lambda:self.run_pair(True))
-        self.text(bar,"Benchmark uses a fixed prompt and up to 64 output tokens.")
-        sides=tk.Frame(self.tests,bg=self.BG)
-        sides.pack(fill="both",expand=True,padx=12,pady=(2,10))
+        caption(bar,"Benchmark uses a fixed prompt and up to 64 output tokens.",side="left",expand=True,padx=6)
+        sides=tk.Frame(self.tests,bg=SHELL)
+        sides.pack(fill="both",expand=True,pady=(0,4))
         self.pickers,self.answers,self.stats=[],[],[]
         for i in range(2):
             sides.columnconfigure(i,weight=1,uniform="side")
             sides.rowconfigure(0,weight=1)
-            frame=tk.Frame(sides,bg=self.BG)
-            frame.grid(row=0,column=i,padx=6,sticky="nsew")
-            choice=ttk.Combobox(frame,state="readonly",font=("Segoe UI",11))
-            choice.pack(fill="x")
+            frame=self.panel(sides,i,12)
+            top=strip(frame,padx=0)
+            tk.Label(top,text="A" if i==0 else "B",font=(BOLD,13),fg=ACCENT if i==0 else MINT,
+                     bg=PANEL).pack(side="left",padx=(1,10))
+            choice=ttk.Combobox(top,state="readonly",width=1,font=(UI,11))
+            choice.pack(fill="x",expand=True,side="left")
             info=tk.StringVar(value="Ready")
-            self.text(frame,var=info)
-            answer=ScrolledText(frame,width=1,height=1,wrap="word",state="disabled",bg="#363539",
-                                fg="#faf7f2",bd=0,padx=12,pady=10,font=self.app.reply.body)
-            answer.pack(fill="both",expand=True)
+            caption(frame,var=info,color=ACCENT if i==0 else MINT,pady=8)
+            tk.Frame(frame,bg=RULE,height=1).pack(fill="x")
+            answer=text_box(frame,font=self.app.reply.body,padx=5,pady=10,spacing2=3)
             self.app.bind_clipboard(answer,transcript=True)
             self.pickers.append(choice)
             self.answers.append(answer)
@@ -2738,10 +3280,20 @@ class ModelManager:
         self.running = True
         self.kind = kind
         self.failed = False
-        self.status.set("Working…")
+        self.feedback.configure(fg=ACCENT)
+        self.status.set({"list":"Looking up public GGUF files…","check":"Checking compatibility…",
+                         "trial":"Preparing comparison…","download":"Starting model download…",
+                         "image":"Starting image support download…","vision":"Checking vision file…",
+                         "import":"Checking model…"}[kind])
         self.cancel.clear()
-        for b in self.actions+self.pickers:
+        for b in self.actions+self.pickers+[self.search]:
             b.configure(state="disabled")
+        for table in (self.remote,self.tree):
+            table.state(["disabled"])
+        if kind in ("download","image"):
+            self.progress.place(x=0,relx=0,relheight=1,relwidth=0 if kind=="download"
+                                else self.checked["size"]/self.transfer_size)
+        self.stop.pack(side="right",after=self.done,padx=8)
         self.stop.configure(state="normal")
         def perform():
             try:
@@ -2753,33 +3305,52 @@ class ModelManager:
 
     def cancel_job(self):
         self.cancel.set()
+        self.stop.configure(state="disabled")
         if self.kind=="trial":
             self.app.engine.stop.set()
         self.status.set("Stopping…")
 
     def complete(self,event,data):
         self.running = False
-        for b in self.actions:
+        self.progress.place_forget()
+        self.feedback.configure(fg=QUIET)
+        for b in self.actions+[self.search]:
             b.configure(state="normal")
+        for table in (self.remote,self.tree):
+            table.state(["!disabled"])
+        self.unload_button.configure(state="normal" if self.library.models else "disabled")
+        self.hide_button.configure(state="normal" if self.item else "disabled")
+        self.get_file.configure(state="normal" if self.remote.selection() else "disabled")
         for picker in self.pickers:
             picker.configure(state="readonly")
-        self.stop.configure(state="disabled")
+        self.stop.pack_forget()
         if self.kind=="trial":
             self.app.update_summary()
         if self.cancel.is_set():
-            self.status.set("Cancelled.")
+            self.status.set("Image download cancelled. The text model is in My models."
+                            if self.kind=="image" else "Cancelled.")
         elif event=="error":
-            self.status.set(data)
-            if self.kind=="list":
-                self.remote_info.set("Check the link and your internet connection.")
+            self.feedback.configure(fg=self.RED)
+            self.status.set(("Text model saved. Image support failed. " if self.kind=="image" else "")+data)
         elif self.kind=="list":
+            if not self.wanted:
+                # Prefer the tested file even if a publisher adds a smaller variant.
+                tested = next((m for m in TESTED if m.repo==data[0]["repo"]),None)
+                if tested:
+                    data = sorted(data,key=lambda f:f["sha256"]!=tested.sha256)
+            self.catalog.pack_forget()
+            self.results.pack(fill="both",expand=True,pady=(0,4))
+            self.file_count.configure(text=f"{len(data)} file"+("s" if len(data)!=1 else ""))
             self.files=data
             for i,item in enumerate(data):
                 self.remote.insert("","end",iid=str(i),values=(item["name"],f'{item["size"]/2**30:.2f} GiB',""))
+            self.fit_files()
             self.remote.selection_set("0")
+            self.remote.focus("0")
             self.remote.see("0")
+            self.describe_file()
             found = self.wanted.lower() in data[0]["name"].lower()
-            self.status.set(f'{data[0]["name"]} is selected. Choose Download selected, or pick another file.' if found
+            self.status.set("Review the model page and license before downloading." if found
                             else "Relay cannot use the linked file, so it selected another one from this page.")
         elif self.kind=="check":
             self.confirm(*data)
@@ -2787,28 +3358,41 @@ class ModelManager:
             self.status.set("Some tests failed. See each result." if self.failed else "Test complete. Both models released.")
         else:
             try:
-                if self.kind=="vision":
+                if self.kind in ("vision","image"):
                     self.library.set_vision(data)
                     cfg=data
                 else:
                     cfg=self.library.add(data)
                 self.refresh(cfg.name)
-                self.tabs.select(self.local)
-                self.status.set("This model can now read images. Attach one in a chat." if self.kind=="vision"
-                                else "Ready in My models. Select Use in chat to switch.")
                 if self.kind=="download" and self.vision_entry:
                     entry=self.vision_entry
-                    self.start("vision",lambda:download_vision(entry,cfg,self.report,self.cancel))
+                    self.start("image",lambda:download_vision(entry,cfg,self.report,self.cancel))
+                else:
+                    self.ready = self.tabs.select()!=str(self.local)
+                    self.tabs.select(self.local)
+                    self.status.set("Image support is ready. Attach an image in chat." if self.kind in ("vision","image")
+                                    else "Ready in My models. Select Use in chat to switch.")
             except (ValueError,sqlite3.Error) as exc:
                 self.status.set(str(exc))
 
     def poll(self):
+        if self.running and self.kind not in ("download","image"):
+            self.progress.place(relx=(time.monotonic()*.6)%1.2-.2,relwidth=.2,relheight=1)
         while not self.events.empty():
             event,data=self.events.get_nowait()
             if event in ("ok","error"):
                 self.complete(event,data)
-            elif event=="report":
-                self.status.set(data)
+            elif event=="report" and not self.cancel.is_set():
+                if isinstance(data,Transfer):
+                    image = self.kind=="image"
+                    stage = "Image support" if image else "Model"
+                    received = data.received + (self.checked["size"] if image else 0)
+                    fraction = received / self.transfer_size
+                    self.progress.place_configure(relwidth=fraction)
+                    self.status.set(f"{stage}   ·   {received/2**30:.2f} / {self.transfer_size/2**30:.2f} GiB"
+                                    f"   ·   {fraction:.0%}")
+                else:
+                    self.status.set(data)
             elif event=="slot":
                 self.slot=data
                 self.stats[data].set("Loading…")
@@ -3055,125 +3639,81 @@ def journal_markdown(rows, title, question="", answer=""):
 
 
 class Journal:
-    BG="#2b2a2e"
-    INK="#faf7f2"
-    MUTED="#b7b1bb"
-    BLUE="#d7c4f3"
-
-    def __init__(self,app,turn=None):
-        self.app=app
-        self.db=app.history.db
-        self.turn=turn
-        self.timer=None
-        self.rows={}
-        self.sources={}
-        self.win=w=app.dialog("Journal sources" if turn else "Journal",1040)
-        w.geometry(f"{min(1060,w.winfo_screenwidth()-60)}x{min(720,w.winfo_screenheight()-95)}")
-        w.minsize(760,540)
+    def __init__(self, app, turn=None):
+        self.app, self.db, self.turn = app, app.history.db, turn
+        self.timer = None
+        self.rows, self.sources = {}, {}
+        title = "Journal sources" if turn else "Journal"
+        self.win = w = app.dialog(title,1080,730,(770,560) if not turn else (720,400))
         w.protocol("WM_DELETE_WINDOW",self.close)
         w.bind("<Escape>",lambda e:self.close())
-        self.message=tk.StringVar()
-        self.marked=tk.BooleanVar(value=False)
-        self.pinned=tk.BooleanVar(value=False)
-        self.current_only=tk.BooleanVar(value=bool(app.recall))
-        top=self.row()
-        self.label(top,"Sources" if turn else "Journal",16,self.INK)
-        self.btn(top,"Close",self.close,right=True)
-        self.export_btn=self.btn(top,"Save recap .md" if turn else "Export .md",self.export,right=True)
-        self.open_btn=self.btn(top,"Open original",self.open_original,right=True)
+        self.message = tk.StringVar()
+        self.marked = tk.BooleanVar(value=False)
+        self.pinned = tk.BooleanVar(value=False)
+        self.current_only = tk.BooleanVar(value=bool(app.recall))
+        top = heading(w,title,app.icons["book"])
+        action_button(top,"Close",self.close,side="right")
+        self.export_btn = action_button(top,"Save recap .md" if turn else "Export .md",self.export,side="right")
+        self.open_btn = action_button(top,"Open original",self.open_original,side="right")
         if not turn:
-            filters=self.row()
-            self.label(filters,"From")
-            self.start=self.field(filters,12)
-            self.label(filters,"To")
-            self.end=self.field(filters,12)
-            for label,days in (("Today",1),("7 days",7),("30 days",30),("All dates",0)):
-                self.btn(filters,label,lambda n=days:self.preset(n))
-            search=self.row()
-            self.label(search,"Search")
-            self.check(search,"Pinned chats",self.pinned,self.refresh)
+            search = strip(w)
+            check_option(search,"Pinned chats",self.pinned,self.refresh,"right")
             if app.current:
-                self.check(search,"Saved set" if app.recall else "This chat",self.current_only,self.refresh)
-            self.search=self.field(search)
-            hint=self.row()
-            self.label(hint,'Local dates in YYYY-MM-DD   ·   All words must match   ·   Use "quotes" for exact phrases',10)
+                check_option(search,"Saved set" if app.recall else "This chat",self.current_only,self.refresh,"right")
+            self.search = field_entry(search,tk.StringVar(),'Search all words or use "exact phrases"')
+            filters = strip(w,pady=(10,0))
+            for label,key in (("From","start"),("To","end")):
+                tk.Label(filters,text=label,bg=SHELL,fg=QUIET,font=(UI,10)).pack(side="left",padx=(0,7))
+                setattr(self,key,field_entry(filters,tk.StringVar(),"YYYY-MM-DD",width=12))
+            for label,days in (("Today",1),("7 days",7),("30 days",30),("All dates",0)):
+                tool(filters,label,lambda n=days:self.preset(n),fg=ACCENT,bold=True).pack(side="left",padx=2)
             for field in (self.start,self.end,self.search):
-                field.bind("<KeyRelease>",self.schedule)
+                watch_field(field,field.variable,self.schedule)
                 field.bind("<Return>",self.refresh)
-                field.bind("<<Paste>>",self.schedule,add="+")
-                field.bind("<<Cut>>",self.schedule,add="+")
             w.bind("<Control-f>",lambda e:self.search.focus_set())
         else:
             d=turn["details"]
             self.sources={s["id"]:s for s in d["journal_sources"]}
-            self.label(self.row(),d["journal"]["label"]+"   ·   Excerpts provided to the model",11)
-        bottom=self.row("bottom")
-        tk.Label(bottom,textvariable=self.message,anchor="w",font=("Segoe UI",10),bg=self.BG,
-                 fg=self.BLUE).pack(fill="x",expand=True,pady=(0,6))
+            caption(w,d["journal"]["label"]+"   ·   Excerpts provided to the model",padx=20)
+        self.feedback = caption(w,var=self.message,side="bottom",padx=20,pady=(4,13))
         if not turn:
-            ask=self.row("bottom")
-            self.ask_btn=app.button(ask,f"Ask {APP_NAME}",self.ask,True)
-            self.ask_btn.pack(side="right")
-            self.question=self.field(ask)
+            ask = strip(w,side="bottom",pady=(6,0))
+            self.ask_btn = action_button(ask,f"Ask {APP_NAME}",self.ask,True,"right")
+            self.question = field_entry(ask,tk.StringVar(),"Ask about these exchanges")
             self.question.bind("<Return>",self.ask)
-            bar=self.row("bottom")
-            self.check(bar,"Selected only",self.marked,self.status)
-            self.label(bar,"Ask about")
+            bar = strip(w,side="bottom")
+            check_option(bar,"Selected only",self.marked,self.status,"right")
+            tk.Label(bar,text="Ask about",bg=SHELL,fg=QUIET,font=(UI,10)).pack(side="left",padx=(0,10))
             for label,q in (("Recap",RECAP),("Decisions","Which decisions did I make? Separate them from mere suggestions."),
                             ("Open items","What was left to do? List unresolved tasks and their dates.")):
-                self.btn(bar,label,lambda text=q:self.suggest(text))
+                tool(bar,label,lambda text=q:self.suggest(text),fg=ACCENT,bold=True).pack(side="left",padx=3)
             self.suggest(RECAP,False)
-        pane=tk.PanedWindow(w,orient="horizontal",bg=self.BG,bd=0,sashwidth=8,showhandle=False)
-        pane.pack(fill="both",expand=True,padx=16,pady=8)
-        left=tk.Frame(pane,bg="#363539")
-        right=tk.Frame(pane,bg="#363539")
-        pane.add(left,minsize=300,width=435)
+        pane=tk.PanedWindow(w,orient="horizontal",bg=SHELL,bd=0,sashwidth=13,showhandle=False)
+        pane.pack(fill="both",expand=True,padx=20,pady=13)
+        left = Surface(pane,PANEL,RULE,13)
+        right = Surface(pane,PANEL,RULE,13)
+        pane.add(left,minsize=305,width=459)
         pane.add(right,minsize=250)
-        self.tree=tree=app.table(left,[("Local time",132),("Exchange",145)])
-        tree.column("Local time",width=142,minwidth=112,stretch=False)
+        self.tree=tree=app.table(left,[("Local time",148),("Exchange",115)],padx=10,pady=12)
+        tree.column("Local time",width=max(148,tkfont.Font(font=(UI,11)).measure("2026-12-30  23:50")+18),
+                    minwidth=112,stretch=False)
         tree.configure(selectmode="browse" if turn else "extended",height=4)
-        tree.tag_configure("other",background="#403d44")
-        self.preview=ScrolledText(right,wrap="word",bd=0,font=app.reply.body,bg=app.log.cget("bg"),
-                                  fg=app.log.cget("fg"),width=1,height=2,padx=14,pady=12,spacing2=3)
-        self.preview.pack(fill="both",expand=True)
-        self.preview.tag_configure("head",foreground=self.BLUE,font=("Segoe UI Semibold",12))
-        self.preview.tag_configure("stamp",foreground="#a9dbc1",font=("Segoe UI",10))
+        tree.tag_configure("other",background="#33333e")
+        self.preview=text_box(right,font=app.reply.body,padx=16,pady=8,spacing2=3)
+        self.preview.frame.pack_configure(padx=(0,9),pady=12)
+        self.preview.tag_configure("head",foreground=INK,font=(BOLD,13),spacing3=6)
+        self.preview.tag_configure("role",foreground=ACCENT,font=(BOLD,11),spacing3=4)
+        self.preview.tag_configure("stamp",foreground=MINT,font=(UI,10))
         self.preview.tag_configure("hit",background="#645328",foreground="#ffffff")
         app.bind_clipboard(self.preview,transcript=True)
         tree.bind("<<TreeviewSelect>>",self.display)
-        tree.bind("<Double-1>",self.open_original)
+        tree.bind("<Double-1>",lambda e:self.open_original() if tree.identify_row(e.y) else None)
         tree.bind("<Return>",self.open_original)
         if turn:
             self.refresh()
         else:
             self.preset(0)
             self.search.focus_set()
-
-    def row(self,side="top"):
-        frame=tk.Frame(self.win,bg=self.BG)
-        frame.pack(side=side,fill="x",padx=17,pady=5)
-        return frame
-
-    def label(self,parent,text,size=10,color=None):
-        tk.Label(parent,text=text,bg=self.BG,fg=color or self.MUTED,anchor="w",
-                 font=("Segoe UI Semibold",size)).pack(side="left",padx=(0,8))
-
-    def check(self,parent,text,var,fn):
-        tk.Checkbutton(parent,text=text,variable=var,command=fn,bg=self.BG,selectcolor="#4a464e",
-                       activebackground=self.BG,fg=self.INK,activeforeground=self.BLUE,
-                       font=("Segoe UI",10)).pack(side="right",padx=4)
-
-    def field(self,parent,width=None):
-        box=tk.Entry(parent,width=width or 10,font=("Segoe UI",11),bg="#403d44",fg=self.INK,
-                     insertbackground="white",relief="flat",highlightthickness=1,
-                     highlightcolor=self.BLUE,highlightbackground="#4a464e")
-        box.pack(side="left",fill="x" if not width else "none",expand=not width,ipady=5,padx=(0,9))
-        return box
-
-    def btn(self,parent,text,fn,right=False):
-        b=self.app.small_button(parent,text,fn)
-        b.pack(side="right" if right else "left",padx=3)
-        return b
 
     @staticmethod
     def replace(entry,text):
@@ -3197,7 +3737,7 @@ class Journal:
             self.win.after_cancel(self.timer)
             self.timer=None
 
-    def schedule(self,event=None):
+    def schedule(self,*args):
         self.cancel()
         self.timer=self.win.after(220,self.refresh)
 
@@ -3272,6 +3812,7 @@ class Journal:
             if not count:
                 msg="No matching exchanges. Try a wider date range or fewer search words."
         self.export_btn.configure(state="normal" if n or self.turn else "disabled")
+        self.feedback.configure(fg=CORAL if self.problem else QUIET)
         self.message.set(self.problem or msg)
 
     def display(self,event=None):
@@ -3288,9 +3829,9 @@ class Journal:
             if self.turn:
                 body.insert("end",journal_slice(row,self.sources[row["id"]]))
             else:
-                body.insert("end","You\n","head")
+                body.insert("end","You\n","role")
                 body.insert("end",row["question"]+"\n\n")
-                body.insert("end","Assistant\n","head")
+                body.insert("end",APP_NAME+"\n","role")
                 body.insert("end",row["answer"])
                 for term in journal_terms(self.search.get())[:20]:
                     start="1.0"
@@ -3301,7 +3842,7 @@ class Journal:
                         start=f"{pos}+{len(term)}c"
                         body.tag_add("hit",pos,start)
         else:
-            body.insert("end","Choose a message to preview its original exchange.","stamp")
+            body.insert("end","Select an exchange to preview it." if self.rows else "No exchanges to preview.","role")
         body.configure(state="disabled")
         body.yview_moveto(0)
 
@@ -3393,23 +3934,32 @@ def history_calls(db):
             yield dict(run=run,usage=call["usage"],state=call["state"])
 
 def usage_overview(app,parent,scope,current):
-    top=tk.Frame(parent,bg="#2b2a2e")
-    top.pack(fill="x",padx=18,pady=(16,5))
-    boxes=[]
-    for i,name in enumerate(("Calls","Tokens","Avg first text","Avg elapsed","Local compute")):
-        top.columnconfigure(i,weight=1,uniform="metrics")
-        cell=tk.Frame(top,bg="#363539",padx=10,pady=8)
-        cell.grid(row=0,column=i,sticky="nsew",padx=(0,5))
-        tk.Label(cell,text=name,bg="#363539",fg="#b7b1bb",font=("Segoe UI",10)).pack(anchor="w")
-        var=tk.StringVar()
+    metrics = strip(parent, padx=0, pady=(13,10))
+    boxes = []
+    for i,name in enumerate(("Calls","Total tokens","Avg first text","Avg elapsed","Local compute")):
+        metrics.columnconfigure(i,weight=1,uniform="metrics")
+        cell = Surface(metrics,PANEL,RULE,12)
+        cell.grid(row=0,column=i,sticky="nsew",padx=(0,9 if i<4 else 0))
+        tk.Label(cell,text=name,bg=PANEL,fg=QUIET,font=(UI,10)).pack(anchor="w",padx=12,pady=(10,1))
+        var = tk.StringVar()
         boxes.append(var)
-        tk.Label(cell,textvariable=var,bg="#363539",fg="#a9dbc1" if i in (1,4) else "#faf7f2",
-                 font=("Segoe UI Semibold",14)).pack(anchor="w")
-    note=tk.Label(parent,bg="#2b2a2e",anchor="w",justify="left",fg="#b7b1bb",font=("Segoe UI",10))
-    note.pack(side="bottom",fill="x",padx=18,pady=(6,15))
-    note.bind("<Configure>",lambda e:note.configure(wraplength=max(360,e.width-10)))
-    tree=app.table(parent,[("Model",245),("Calls",55),("Input",82),("Output",82),
+        tk.Label(cell,textvariable=var,bg=PANEL,fg=MINT if i==4 else ACCENT if i==1 else INK,
+                 font=(BOLD,15)).pack(anchor="w",padx=12,pady=(0,10))
+    labels = strip(parent,padx=0)
+    inputs = tk.Label(labels,bg=SHELL,fg=ACCENT,font=(BOLD,10))
+    inputs.pack(side="left")
+    outputs = tk.Label(labels,bg=SHELL,fg=MINT,font=(BOLD,10))
+    outputs.pack(side="right")
+    track = tk.Frame(parent,bg=RULE,height=7)
+    track.pack(fill="x",pady=(4,15))
+    left = tk.Frame(track,bg=ACCENT)
+    right = tk.Frame(track,bg=MINT)
+    note = caption(parent,side="bottom",pady=(10,5))
+    body = panel(parent,padx=0,inset=10)
+    tree = app.table(body,[("Model",190),("Calls",60),("Input",82),("Output",82),
                            ("First text",90),("Elapsed",85),("Avg tok/s",88),("Compute",110)])
+    empty = tk.Label(tree,text="No recorded calls in this view",font=(UI,11),fg=QUIET,bg=PANEL)
+
     def avg(rows,k):
         values=[t["usage"][k] for t in rows if t["usage"].get(k) is not None]
         return duration(sum(values)/len(values)) if values else "—"
@@ -3425,6 +3975,20 @@ def usage_overview(app,parent,scope,current):
         for var,value in zip(boxes,(len(rows),f'{num(rows,"total_tokens"):,}',avg(rows,"first_text_ms"),
                                     avg(rows,"elapsed_ms"),compute(rows))):
             var.set(value)
+        incoming, outgoing = num(rows,"prompt_tokens"), num(rows,"output_tokens")
+        total = incoming + outgoing
+        inputs.configure(text=f"{incoming:,} input tokens")
+        outputs.configure(text=f"{outgoing:,} output tokens")
+        left.place_forget()
+        right.place_forget()
+        if incoming:
+            left.place(relwidth=incoming/total,relheight=1)
+        if outgoing:
+            right.place(relx=incoming/total,relwidth=outgoing/total,relheight=1)
+        if rows:
+            empty.place_forget()
+        else:
+            empty.place(relx=.5,rely=.5,anchor="center")
         for name,group in usage_model(rows).items():
             rates = [r["usage"]["tokens_per_second"] for r in group
                      if r["usage"].get("tokens_per_second") is not None and not r["run"].get("provider")]
@@ -3436,30 +4000,28 @@ def usage_overview(app,parent,scope,current):
         note.configure(text=("Includes saved chat and summary calls. " if rows else "Send a message to see usage. ")+
                        (f"{missing} without counts. " if missing else "")+
                        "First text, elapsed and speed are per-call averages. Compute sums measured local inference time.")
-    scope.trace_add("write",render)
+    watch_field(parent,scope,render)
     render()
 
 def usage_window(app):
-    win=app.dialog(f"Usage · {APP_NAME}",1100)
-    win.geometry(f"{min(1100,win.winfo_screenwidth()-50)}x{min(600,win.winfo_screenheight()-105)}")
-    win.minsize(735,415)
+    win=app.dialog(f"Usage · {APP_NAME}",1090,670,(790,545))
+    top=heading(win,"Usage",app.icons["usage"])
+    tk.Label(top,text="Saved calls   ·   Benchmarks excluded",bg=SHELL,fg=QUIET,font=(UI,10)).pack(side="right")
     rows=list(audit_rows(app.turns))
     for item in rows:
         if not item["run"]:
             item["run"]={"model":app.current["model"]}
     tabs=ttk.Notebook(win,style="Dialog.TNotebook")
-    tabs.pack(fill="both",expand=True,padx=8,pady=(12,2))
-    overview=tk.Frame(tabs,bg="#2b2a2e")
-    calls=tk.Frame(tabs,bg="#2b2a2e")
-    tabs.add(overview,text="By model")
-    tabs.add(calls,text="This chat · Calls")
+    tabs.pack(fill="both",expand=True,padx=20,pady=(0,4))
+    overview=tk.Frame(tabs,bg=SHELL)
+    calls=tk.Frame(tabs,bg=SHELL)
+    tabs.add(overview,text="  By model",image=app.icons["cube"],compound="left")
+    tabs.add(calls,text="  This chat · Calls",image=app.icons["chat"],compound="left")
     scope=tk.StringVar(value="This chat" if rows else "All saved chats")
-    filt=tk.Frame(overview,bg="#2b2a2e")
-    filt.pack(fill="x",padx=18,pady=(12,0))
+    filt=strip(overview,padx=0,pady=(10,0))
+    tk.Label(filt,text="Show usage for",fg=QUIET,bg=SHELL,font=(UI,10)).pack(side="left",padx=(0,9))
     ttk.Combobox(filt,textvariable=scope,values=("This chat","All saved chats"),
-                 state="readonly",font=("Segoe UI",11),width=19).pack(side="left")
-    tk.Label(filt,text="Saved chat activity  ·  Benchmarks excluded",bg="#2b2a2e",fg="#d7c4f3",
-             font=("Segoe UI",10)).pack(side="right")
+                 state="readonly",font=(UI,11),width=19).pack(side="left")
     usage_overview(app,overview,scope,rows)
     return win,calls,rows
 
@@ -3500,49 +4062,30 @@ class UpdateManager:
             self.win.lift()
             return
         app = self.app
-        self.parent = parent
-        win = self.win = app.dialog("Relay updates", 670)
-        win.geometry(f"{min(670, win.winfo_screenwidth()-50)}x{min(558, win.winfo_screenheight()-85)}")
-        win.minsize(565, 445)
-        if parent:
-            win.transient(parent)
-        win.protocol("WM_DELETE_WINDOW", self.hide)
-        win.bind("<Escape>", lambda e:self.hide())
-        bg = win["bg"]
-        head = tk.Frame(win, bg=bg)
-        head.pack(fill="x", padx=22, pady=(18,4))
-        tk.Label(head, text="Relay updates", font=(BOLD,16), bg=bg, fg=INK).pack(side="left")
-        tk.Label(head, text=f"Current version   {APP_VERSION}", font=(UI,10), bg=bg, fg=QUIET).pack(side="right")
-        tk.Label(win, text="GitHub   /   JakeLoz / Relay     ·     Stable     ·     Windows x64",
-                 bg=bg, fg=QUIET, font=(UI,10)).pack(anchor="w", padx=22)
-        bar = tk.Frame(win, bg=bg)
-        bar.pack(side="bottom", fill="x", padx=22, pady=(8,18))
-        self.action = app.button(bar, "Check now", self.primary, True)
-        self.action.pack(side="right")
-        self.later = app.button(bar, "Close", self.hide)
-        self.later.pack(side="right", padx=8)
-        self.recheck = tool(bar, "Check again", self.check, fg=ACCENT)
-        tool(bar, "Releases ↗", self.open_releases, fg=ACCENT).pack(side="left")
-        tk.Label(win, text="Only checks release information. Downloads and setup need your approval.",
-                 font=(UI,10), bg=bg, fg=QUIET, anchor="w", wraplength=510, justify="left").pack(
-                     side="bottom", anchor="w", padx=44)
-        tk.Checkbutton(win, text="Automatically check GitHub when Relay starts", variable=self.auto,
-                       command=self.set_auto, fg=INK, bg=bg, selectcolor="#4a464e", activebackground=bg,
-                       activeforeground=INK, font=(BOLD,10)).pack(side="bottom", anchor="w", padx=19, pady=(8,0))
-        self.title = tk.Label(win, bg=bg, font=(BOLD,13), anchor="w")
-        self.title.pack(fill="x", padx=22, pady=(14,0))
-        self.description = tk.Label(win, bg=bg, fg=INK, font=(UI,10), anchor="w", justify="left", wraplength=510)
-        self.description.pack(fill="x", padx=22, pady=(3,9))
+        win = self.win = app.dialog("Relay updates",700,585,(575,490),parent=parent)
+        win.protocol("WM_DELETE_WINDOW",self.hide)
+        win.bind("<Escape>",lambda e:self.hide())
+        head = heading(win,"Relay updates",app.icons["latest"])
+        tk.Label(head,text=f"Version {APP_VERSION}   ·   Windows x64",font=(UI,10),bg=SHELL,fg=QUIET).pack(side="right")
+        bar = strip(win,side="bottom",pady=(10,16))
+        self.action = action_button(bar,"Check now",self.primary,True,"right")
+        self.later = action_button(bar,"Close",self.hide,side="right")
+        self.recheck = tool(bar,"Check again",self.check,fg=ACCENT)
+        tool(bar,"Releases ↗",self.open_releases,fg=ACCENT).pack(side="left")
+        caption(win,"Only checks release information. Downloads and setup need your approval.",
+                side="bottom",padx=45)
+        check_option(strip(win,side="bottom",pady=(10,0)),"Automatically check GitHub when Relay starts",
+                     self.auto,self.set_auto)
+        info = panel(win,expand=False)
+        self.title = caption(info,color=ACCENT,font=(BOLD,13))
+        self.description = caption(info,color=INK,pady=(4,10))
         style = ttk.Style(win)
         style.configure("Updates.Horizontal.TProgressbar", background=ACCENT, lightcolor=ACCENT,
                         darkcolor=ACCENT, troughcolor="#46434b", bordercolor="#46434b", thickness=6)
-        self.meter = ttk.Progressbar(win, style="Updates.Horizontal.TProgressbar", maximum=1)
-        self.meter.pack(fill="x", padx=24, pady=(0,10))
-        self.caption = tk.Label(win, bg=bg, fg=QUIET, anchor="w", font=(UI,10))
-        self.caption.pack(fill="x", padx=22, pady=(0,5))
-        self.notes = ScrolledText(win, bg="#363539", fg=INK, font=(UI,11), padx=12, pady=9,
-                                  bd=0, wrap="word", height=2, width=1, state="disabled")
-        self.notes.pack(fill="both", expand=True, padx=22)
+        self.meter = ttk.Progressbar(info,style="Updates.Horizontal.TProgressbar",maximum=1)
+        self.meter.pack(fill="x")
+        self.caption = caption(win,font=(BOLD,11),padx=20,pady=(14,7))
+        self.notes = text_box(panel(win),spacing2=3)
         self.draw()
 
     def hide(self):
@@ -3551,8 +4094,6 @@ class UpdateManager:
             return
         self.win.destroy()
         self.win = None
-        if self.parent and self.parent.winfo_exists():
-            self.parent.grab_set()
 
     def open_releases(self):
         try:
@@ -3599,11 +4140,7 @@ class UpdateManager:
                 notes = f"{self.release.filename}    ·    {self.release.size / 2**20:.1f} MiB\n\n" + notes
             if self.path:
                 notes = f"SHA-256 verified\n{self.release.digest}\n\n{notes}"
-        self.notes.configure(state="normal")
-        self.notes.delete("1.0", "end")
-        self.notes.insert("1.0", notes)
-        self.notes.configure(state="disabled")
-        self.notes.yview_moveto(0)
+        replace_text(self.notes,notes)
         self.recheck.pack_forget()
         if self.job:
             label = "Cancel"
@@ -3825,7 +4362,7 @@ class Chat:
         self.input.bind("<<Modified>>",self.draft_changed)
         self.bind_clipboard(self.log,transcript=True)
         self.bind_clipboard(self.input)
-        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.protocol("WM_DELETE_WINDOW", self.request_close)
         # Start privately on the model list. Resume the last conversation on demand.
         self.open_chat(None)
         self.engine = Engine()
@@ -3839,18 +4376,19 @@ class Chat:
         side_head=tk.Frame(side,bg=RAIL,height=59)
         side_head.pack(fill="x",pady=(0,6))
         side_head.pack_propagate(False)
-        self.brand=tk.Label(side_head,text=APP_NAME,fg=INK,bg=RAIL,font=(BOLD,13),anchor="w")
+        self.brand=tk.Label(side_head,text="  "+APP_NAME,image=self.icons["brand"],compound="left",
+                            fg=INK,bg=RAIL,font=(BOLD,15),anchor="w")
         self.sidebar_button=tool(side_head,"",self.toggle_sidebar,self.icons["rail"],padx=6,pady=4)
         self.sidebar_button.pack(side="right",padx=13,ipadx=5,ipady=5)
         self.navigation=[]
         self.new_bg=Surface(side,ACCENT,radius=10)
         self.new_bg.pack(fill="x",padx=12,pady=(0,13))
-        self.new=tool(self.new_bg,"New chat",lambda:(self.hide_overlay(),self.clear()),self.icons["new"],fg=PRIMARY_INK,
+        self.new=tool(self.new_bg,"New chat",self.new_chat,self.icons["new"],fg=PRIMARY_INK,
                       hover="#dfcff9",size=11,bold=True,rounded=True,padx=1,pady=3)
         self.new.pack(fill="both",expand=True,padx=6,pady=4)
         self.navigation.append((self.new,"New chat","Ctrl+N"))
         def nav(label,icon,cmd,key="",bottom=False):
-            w=tool(side,label,lambda:(self.hide_overlay(),cmd()),self.icons[icon],size=11,anchor="w",padx=12,pady=7,hover="#363539")
+            w=tool(side,label,lambda:(self.hide_overlay(),cmd()),self.icons[icon],size=11,anchor="w",padx=12,pady=7,hover="#302f38")
             w.pack(side="bottom" if bottom else "top",fill="x",padx=9,pady=1)
             self.navigation.append((w,label,key))
             return w
@@ -3867,7 +4405,7 @@ class Chat:
         self.recents=tk.Frame(side,bg=RAIL)
         tk.Frame(self.recents,height=1,bg=RULE).pack(fill="x",padx=17,pady=(14,11))
         self.recent_toggle=tool(self.recents,"Recent chats",self.toggle_recents,
-                                fg=QUIET,hover="#252428",anchor="w",bold=True,padx=11)
+                                fg=QUIET,hover="#302f38",anchor="w",bold=True,padx=11)
         self.resume=tool(self.recents,"Resume last chat",self.resume_latest,
                          self.icons["chat"],fg="#e3d5f6",hover="#403d44",anchor="w",padx=11)
         self.recent_toggle.pack(fill="x",padx=9,pady=(0,4))
@@ -3927,13 +4465,15 @@ class Chat:
         while len(holders)<count:
             holder=tk.Frame(self.recent_list,bg=RAIL,height=34)
             holder.pack_propagate(False)
-            tool(holder,"",lambda h=holder:self.open_recent(h),hover="#403d44",
-                 anchor="w",padx=10,pady=3).pack(fill="both",expand=True)
+            holder.button=tool(holder,"",lambda h=holder:self.open_recent(h),hover="#403b4b",
+                               anchor="w",padx=9,pady=3)
+            holder.button.pack(fill="both",expand=True,padx=(3,0))
+            holder.marker=tk.Frame(holder,bg=ACCENT)
             holders.append(holder)
         for holder in holders[count:]:
             holder.pack_forget()
             holder.chat=None
-            holder.winfo_children()[0].configure(text="",image="")
+            holder.button.configure(text="",image="")
         return holders[:count]
 
     def render_recents(self):
@@ -3950,19 +4490,23 @@ class Chat:
         for chat,holder in zip(shown,self.recent_holders(len(shown))):
             current=self.current and chat["id"]==self.current["id"]
             name=" ".join(chat["title"].split())
-            limit=146 if chat["pinned"] else 178
+            limit=146 if chat["pinned"] else 172
             if font.measure(name)>limit:
                 while name and font.measure(name+"…")>limit:
                     name=name[:-1]
                 name+="…"
             holder.chat=chat
-            color,ink=("#49414f","#e7dcfb") if current else (RAIL,"#d0cad3")
+            color,ink=("#393344","#eee6ff") if current else (RAIL,"#cdcbd5")
             holder.configure(bg=color)
-            holder.winfo_children()[0].configure(
+            if current:
+                holder.marker.place(x=0,y=0,width=3,relheight=1)
+            else:
+                holder.marker.place_forget()
+            holder.button.configure(
                 text=("  " if chat["pinned"] else "")+name,image=self.icons["pin"] if chat["pinned"] else "",
                 bg=color,fg=ink,activeforeground=ink,state=self.browse["state"])
             if not holder.winfo_manager():
-                holder.pack(fill="x",padx=9,pady=1)
+                holder.pack(fill="x",padx=12,pady=1)
 
     def toggle_sidebar(self):
         self.sidebar_pref=not self.compact
@@ -3984,14 +4528,14 @@ class Chat:
         bar.grid(row=0,column=0,sticky="w",padx=(21,0),pady=12)
         top.columnconfigure(0,weight=1)
         self.model_font = tkfont.Font(family=BOLD, size=12)
-        self.choices=ttk.Combobox(bar,values=list(self.library.models),state="readonly",
+        self.choices=ttk.Combobox(bar,values=list(self.library.models),state="readonly",postcommand=self.fit_dropdown,
                                    width=17,style="Model.TCombobox",font=self.model_font,cursor="hand2")
         self.choices.set(self.library.default)
         self.choices.pack(side="left",padx=(0,10))
         self.choices.bind("<MouseWheel>",lambda e:"break")
         def full_name(event):
-            if self.model_font.measure(self.choices.get()) > self.choices.winfo_width() - 32:
-                self.tip.configure(text=self.choices.get())
+            if self.model_font.measure(self.choices.get()) > self.choices.winfo_width() - 40:
+                self.tip.configure(text=self.choices.get(),wraplength=self.main.winfo_width()-60)
                 self.tip.place(x=self.choices.winfo_rootx()-self.root.winfo_rootx(),y=47)
                 self.tip.lift()
         self.choices.bind("<Enter>",full_name)
@@ -4002,6 +4546,7 @@ class Chat:
                                fg="#a9dbc1",padx=5,pady=4,bold=True)
         self.local_status.pack(side="left")
         self.dashboard=Dashboard(top,self.icons["meter"])
+        self.dashboard.strip.grid(row=0,column=1,sticky="e",padx=(5,19))
         tk.Frame(top,height=1,bg=RULE).grid(row=2,column=0,columnspan=2,sticky="ew")
 
     def make_transcript(self):
@@ -4013,14 +4558,34 @@ class Chat:
         self.log.bind("<Configure>",self.on_log_resize)
         self.was_at_bottom=True
         self.log.configure(yscrollcommand=self.scroll_position)
-        self.log.tag_config("stats",foreground="#b7b1bb",font=(MONO,9),spacing1=4)
-        self.reply=ReplyView(self.log)
-        for tag,color in (("you","#f0ede9"),("bot","#d7c4f3"),("error","#ffa89d")):
-            self.log.tag_config(tag,foreground=color,font=(BOLD,11),spacing1=4,spacing3=7)
-        self.log.tag_config("bot",spacing1=17)
+        self.log.tag_config("stats",foreground="#aeabba",font=(UI,10),spacing1=3)
+        self.log.tag_config("stat_separator",foreground="#797585",font=(UI,10))
+        self.stat_separator = "     |     "
+        self.bottom_id = None
+        self.reply=ReplyView(self.log, Transcript.INSET)
+        self.log.tag_config("you",foreground=INK,font=(BOLD,11),spacing1=10,spacing3=4)
+        self.log.tag_config("bot",foreground=ACCENT,font=(BOLD,11),spacing1=18,spacing3=4)
+        self.log.tag_config("error",foreground="#ffa89d",font=(BOLD,11),spacing1=4,spacing3=7)
+        self.log.tag_config("question",spacing1=2,spacing3=3)
+        for tag in ("question","stats","error","actions"):
+            self.log.tag_config(tag,lmargin1=Transcript.INSET,lmargin2=Transcript.INSET)
         self.shelf = ModelShelf(page, self)
 
     def on_log_resize(self,event):
+        # Keep the token counts together below the reply actions on narrow windows.
+        separator = "\n" if event.width < 705 else "     |     "
+        if separator != self.stat_separator:
+            self.stat_separator = separator
+            ranges = self.log.tag_ranges("stat_separator")
+            self.log.configure(state="normal")
+            try:
+                for i in range(len(ranges)-2,-1,-2):
+                    self.log.replace(ranges[i], ranges[i+1], separator, "stat_separator")
+            finally:
+                self.log.configure(state="disabled")
+            if ranges:
+                # Changing the number of lines invalidates Tk's scroll fractions.
+                self.log.count("1.0","end","update","ypixels")
         if self.was_at_bottom and self.turns and not self.rendering_history:
             self.log.yview_moveto(1)
 
@@ -4046,6 +4611,14 @@ class Chat:
         self.log.stop_motion()
         self.log.yview_moveto(1)
 
+    def follow_after_layout(self):
+        # Buttons and thumbnails only get their final heights at idle.
+        if self.bottom_id is None:
+            def follow():
+                self.bottom_id = None
+                self.to_bottom()
+            self.bottom_id = self.root.after_idle(follow)
+
     def make_composer(self):
         self.footer=footer=tk.Frame(self.main,bg=SHELL)
         footer.grid(row=2,column=0,sticky="ew")
@@ -4062,26 +4635,27 @@ class Chat:
         self.gauge_color="#cab8ef"
         tk.Label(meter,textvariable=self.meter_text,bg=SHELL,fg=QUIET,
                  font=(UI,10),anchor="w").pack(side="left",fill="x",expand=True)
-        self.compose=box=Surface(footer,"#363539","#59545e",16)
+        self.compose=box=Surface(footer,COMPOSER,"#54535e",18)
         box.pack(fill="x")
         self.thumbs=tk.Frame(box,bg=box["bg"])
+        self.thumb_layout=None
         self.input=tk.Text(box,width=1,height=2,wrap="word",bd=0,highlightthickness=0,
                            insertbackground=ACCENT,selectbackground="#665579",selectforeground="white",
                            padx=1,pady=1,font=(UI,12))
-        self.input.pack(fill="x",padx=17,pady=(14,7))
+        self.input.pack(fill="x",padx=18,pady=(14,6))
         self.placeholder=tk.Label(self.input,text="Enter a prompt…",font=(UI,12),fg="#b7b1bb",cursor="xterm",bd=0)
         self.placeholder.bind("<Button-1>",lambda e:self.input.focus_set())
-        self.input.bind("<Configure>", self.schedule_composer)
+        self.input.bind("<Configure>", self.resize_input)
         self.input.bind("<FocusIn>", self.schedule_composer)
         self.input.bind("<FocusOut>", self.schedule_composer)
         self.tools=tools=tk.Frame(box,bg=box["bg"])
-        tools.pack(fill="x",padx=11,pady=(0,10))
-        self.send_bg=Surface(tools,ACCENT,radius=10)
+        tools.pack(fill="x",padx=12,pady=(0,11))
+        self.send_bg=Surface(tools,ACCENT,radius=13)
         self.send_bg.pack(side="right",padx=(4,0))
         self.action=tool(self.send_bg,"Send",self.send,self.icons["send"],fg=PRIMARY_INK,
-                         hover="#dfcff9",bold=True,rounded=True,padx=4,pady=2)
+                         hover="#dfcff9",bold=True,rounded=True,padx=8,pady=3)
         self.action.pack(padx=7,pady=4)
-        self.attach=tool(tools,"Attach",self.choose_files,self.icons["clip"])
+        self.attach=tool(tools,"Attach",self.choose_files,self.icons["clip"],fg=INK)
         self.attach.pack(side="left",padx=(0,6))
         self.persona=tool(tools,"General",self.show_profile,self.icons["style"])
         self.persona.pack(side="left",padx=(0,6))
@@ -4096,6 +4670,12 @@ class Chat:
         tk.Label(info,textvariable=self.status,font=(UI,10),fg=QUIET,bg=SHELL,
                  anchor="w").pack(side="left",fill="x",expand=True)
 
+    def resize_input(self,event):
+        # A long paste can move the caret below the viewport before Tk
+        # finishes laying out the expanded composer.
+        self.input.see("insert")
+        self.schedule_composer()
+
     def schedule_composer(self,event=None):
         if not self.composer_id:
             self.composer_id=self.root.after_idle(self.fit_composer)
@@ -4105,21 +4685,22 @@ class Chat:
         text=self.input
         empty=text.compare("end-1c","==","1.0")
         if empty:
-            self.placeholder.place(x=4,y=1)
+            self.placeholder.place(x=3,y=0)
         else:
             self.placeholder.place_forget()
         focused=str(text.tk.call("focus"))==str(text)
-        self.compose.paint(text["bg"],"#9885ad" if focused else "#59545e")
+        self.compose.paint(text["bg"],"#b39bdf" if focused else "#5e5b69")
         # Count wrapped lines in Tk. Limit expansion so the transcript stays reachable.
         lines=1 if empty else 1+(text.count("1.0","end-1c","displaylines") or (0,))[0]
-        limit=max(2,min(7,(self.root.winfo_height()-330)//(self.reply.body.metrics("linespace")+6)))
-        target=max(2,min(lines,limit))
+        min_lines = 1 if self.root.winfo_height() < 540 else 2
+        space = self.root.winfo_height() - 330 - (self.thumbs.winfo_reqheight() if self.thumbs.winfo_manager() else 0)
+        limit = min(7, space // (self.reply.body.metrics("linespace")+6))
+        target = max(min_lines, min(lines,limit))
         if text["height"]!=target:
             follow=self.log.yview()[1]>=.998
             text.configure(height=target)
             if follow:
-                self.root.after_idle(self.to_bottom)
-            text.see("insert")
+                self.follow_after_layout()
 
     def schedule_layout(self,event):
         if event.widget is self.root and self.resize_id is None:
@@ -4150,10 +4731,10 @@ class Chat:
             if compact:
                 self.brand.pack_forget()
             else:
-                self.brand.pack(side="left",padx=(20,0))
+                self.brand.pack(side="left",padx=(14,0))
             self.sidebar_button.pack_configure(padx=17 if compact else 13)
             for w,label,_ in self.navigation:
-                w.configure(text="" if compact else label,anchor="center" if compact or w is self.new else "w")
+                w.configure(text="" if compact else "  "+label,anchor="center" if compact or w is self.new else "w")
                 w.pack_configure(ipady=(4 if w is self.new else 7) if compact else 0)
                 if w is not self.new:
                     w.configure(padx=6 if compact else 12)
@@ -4167,7 +4748,7 @@ class Chat:
                 self.updates.paint_badge()
             self.render_recents()
         available=width-(0 if overlay else side_width+1)
-        margin=max(12 if available<680 else 28,(available-920)//2)
+        margin=max(14 if available<680 else 32,(available-840)//2)
         self.footer.grid_configure(padx=margin)
         self.log.place(x=margin-10,y=0,relwidth=1,width=-2*(margin-10),relheight=1)
         self.log.lower()
@@ -4175,54 +4756,48 @@ class Chat:
         self.fit_tools(available-2*margin)
         self.schedule_composer()
 
+    def fit_dropdown(self):
+        # Show the full model names in the native list even when the header is compact.
+        longest = max((self.model_font.measure(name) for name in self.library.models),default=0)
+        width = min(longest+32,self.main.winfo_width()-45)
+        extra = max(0,width-self.choices.winfo_width())
+        ttk.Style(self.root).configure("Model.TCombobox",postoffset=(0,3,extra,0))
+
     def fit_header(self,width):
         # A combobox measures width in zeros. Leave room for the status and live metrics.
         digit = max(1, self.model_font.measure("0"))
-        stacked = width < 813
-        room = width - (195 if stacked else 545)
+        narrow = width < 745
+        room = width - (330 if narrow else 510)
         selected = self.model_font.measure(self.choices.get()) // digit + 2
         longest = max(map(len, self.choices["values"]), default=0)
         target = max(14, min(24, longest), min(40, selected))
         chars = min(target, max(13, room // digit))
-        if (stacked,chars)==self.header_size:
+        if (narrow,chars)==self.header_size:
             return
-        self.header_size=stacked,chars
+        if self.header_size is None or self.header_size[0]!=narrow:
+            self.dashboard.compact(narrow)
+        self.header_size=narrow,chars
         self.choices.configure(width=chars)
-        self.model_bar.grid_configure(pady=(6,0) if stacked else 12)
-        strip=self.dashboard.strip
-        if stacked:
-            strip.grid(row=1,column=0,columnspan=2,sticky="w",padx=14,pady=(0,5))
-        else:
-            strip.grid(row=0,column=1,columnspan=1,sticky="e",padx=(5,19))
+        self.model_bar.grid_configure(pady=8 if narrow else 12)
 
     def fit_tools(self,width):
         close=width<625
+        self.show_thumbs(width)
         self.attach.configure(text="" if close else "  Attach")
         self.paste_button.configure(text="" if close else "  Paste")
-        self.hint.configure(text="Shift + Enter for a new line" if width>820 else "")
+        self.hint.configure(text="Shift+Enter for a new line" if width>730 and not self.files and not self.recall else "")
         if hasattr(self,"profile"):
-            self.persona.configure(text="  "+self.profile["name"]+(" +" if self.profile["instructions"] else ""))
+            self.persona.configure(text="  "+self.profile["name"]+(" +" if self.profile["instructions"] else "")+"  ˅")
         if self.files:
             name=attachment_name(self.files[0])
             caption=f"{len(self.files)} files" if len(self.files)>1 else (name if len(name)<17 else name[:13]+"…")
             self.review.configure(text=f"Files ({len(self.files)})" if close else caption)
 
 
-    def button(self, parent, text, cmd, primary=False):
-        return tk.Button(parent,text=text,command=cmd,relief="flat",bd=0,padx=14,pady=7,cursor="hand2",
-                         bg=ACCENT if primary else "#4a464e",fg=PRIMARY_INK if primary else INK,
-                         activebackground="#dfcff9" if primary else "#59545e",
-                         activeforeground=PRIMARY_INK if primary else INK,
-                         disabledforeground="#b7b1bb",font=(BOLD,11))
-
     def small_button(self, parent, text, command):
-        if parent is self.log or parent.master is self.log:
-            b=tool(parent,text,command,fg="#d0cad3",padx=5,pady=3)
-            b.bind("<MouseWheel>", self.log.wheel)
-            return b
-        return tk.Button(parent,text=text,command=command,cursor="hand2",relief="flat",bd=0,
-                         padx=9,pady=2,bg="#4a464e",fg="#e7dcfb",activebackground="#59545e",
-                         activeforeground="white",font=(BOLD,10))
+        b=tool(parent,text,command,fg=QUIET,padx=5,pady=3)
+        b.bind("<MouseWheel>", self.log.wheel)
+        return b
 
     def apply_appearance(self):
         settings = self.appearance
@@ -4239,9 +4814,10 @@ class Chat:
                     b.configure(bg=bg)
             elif isinstance(child,tk.Button):
                 child.configure(bg=bg)
-        self.input.configure(font=self.reply.body,bg=input_bg,fg=input_fg,
-                             spacing2=CHAT_SPACING[settings["spacing"]][0])
+        self.input.configure(font=self.reply.body,bg=input_bg,fg=input_fg)
         self.placeholder.configure(bg=input_bg,font=self.reply.body)
+        self.thumbs.configure(bg=input_bg)
+        self.show_thumbs(self.footer.winfo_width())
         self.tools.configure(bg=input_bg)
         self.hint.configure(bg=input_bg)
         for w in (self.attach,self.paste_button,self.persona,self.review):
@@ -4271,18 +4847,18 @@ class Chat:
         return "break"
 
     def show_appearance(self):
-        win = self.dialog("Chat appearance", 650)
-        win.minsize(550, 400)
-        self.label(win, "Chat appearance")
-        fields = tk.Frame(win, bg="#2b2a2e")
-        fields.pack(fill="x", padx=18)
+        win = self.dialog("Chat appearance", 750, 530, (625,445))
+        top = heading(win,"Chat appearance",self.icons["appearance"])
+        tool(top, f"Relay {APP_VERSION}   ·   Updates", lambda:self.updates.show(win),
+             fg=ACCENT).pack(side="right")
+        fields = strip(win)
         choices = {}
         for col, (key, label, options, width) in enumerate((
                 ("family", "Font", self.chat_fonts, 17),
                 ("size", "Size (pt)", FONT_SIZES, 6),
                 ("spacing", "Spacing", tuple(CHAT_SPACING), 10),
                 ("theme", "Chat theme", tuple(CHAT_THEMES), 13))):
-            tk.Label(fields, text=label, bg="#2b2a2e", fg="#b7b1bb", font=("Segoe UI",10)).grid(
+            tk.Label(fields, text=label, bg=SHELL, fg=QUIET, font=(UI,10)).grid(
                 row=0, column=col, sticky="w", pady=(0,3))
             choice = ttk.Combobox(fields, values=options, state="readonly", width=width,
                                   font=("Segoe UI", 10))
@@ -4305,18 +4881,15 @@ class Chat:
                 choices[key].set(value)
             update_preview()
 
-        bar = tk.Frame(win, bg="#2b2a2e")
-        bar.pack(side="bottom", fill="x", padx=18, pady=(8,16))
-        self.button(bar, "Defaults", reset).pack(side="left")
-        self.button(bar, "Apply", apply, True).pack(side="right")
-        self.button(bar, "Cancel", win.destroy).pack(side="right", padx=8)
-        tool(win, f"Relay {APP_VERSION}   ·   Updates    Ctrl+U", lambda:self.updates.show(win),
-             fg=ACCENT, padx=0).pack(side="bottom", anchor="w", padx=18)
-        tk.Label(win, text="All chats     ·     Ctrl + and Ctrl − to zoom     ·     Ctrl 0 to reset size",
-                 font=("Segoe UI",10), bg="#2b2a2e", fg="#b7b1bb").pack(side="bottom",anchor="w",padx=18)
-        preview = ScrolledText(win, wrap="word", height=1, width=1, state="disabled", bd=0,
-                               highlightthickness=0, pady=10, font=("Segoe UI", 12))
-        preview.pack(fill="both", expand=True, padx=18, pady=14)
+        bar = strip(win,side="bottom",pady=(10,16))
+        action_button(bar,"Defaults",reset)
+        action_button(bar,"Apply",apply,True,"right")
+        action_button(bar,"Cancel",win.destroy,side="right")
+        caption(win,"All chats     ·     Ctrl + and Ctrl − to zoom     ·     Ctrl 0 to reset size",
+                side="bottom",padx=20)
+        sample = panel(win,pady=14,inset=10)
+        caption(sample,"Live preview",font=(BOLD,10),color=ACCENT,padx=6,pady=(0,8))
+        preview = text_box(sample,font=(UI,12),pady=8)
         view = ReplyView(preview)
         view.render(f"### {APP_NAME}\n\nThe **quick brown fox** jumps over the lazy dog.\n\n"
                     "- Compare characters  0 O  1 l I  5 S  8 B\n"
@@ -4361,7 +4934,7 @@ class Chat:
             self.action.configure(text="  Add model" if empty else "  Send",
                                   image=self.icons["new" if empty else "send"])
             self.choices.configure(state="disabled" if empty or self.reading else "readonly")
-        self.placeholder.configure(text="Draft a prompt…" if empty else "Enter a prompt…")
+        self.placeholder.configure(text="Draft a message…" if empty else "Write a message…")
         self.fit_header(self.main.winfo_width())
         self.shelf.refresh()
 
@@ -4512,7 +5085,6 @@ class Chat:
                 self.review.pack(side="left",before=self.paste_button)
             else:
                 self.review.pack_forget()
-        self.show_thumbs()
         self.fit_tools(self.footer.winfo_width())
         self.schedule_preview()
 
@@ -4524,14 +5096,24 @@ class Chat:
         button.photo = photo
         return button
 
-    def show_thumbs(self):
+    def show_thumbs(self,width):
         """Show attached images above the draft."""
+        pictures = [] if self.recall else [f for f in self.files if isinstance(f, images.Picture)]
+        # Reserve room for each remove button and the padding between tiles.
+        compact = self.root.winfo_height() < 540 or width < 34 + 148 * len(pictures)
+        # The callbacks below capture specific attachments. Two drafts can
+        # contain identical images but must never share their remove buttons.
+        layout = (tuple(map(id,pictures)),compact,self.thumbs["bg"])
+        if layout == self.thumb_layout:
+            return
+        self.thumb_layout = layout
+        self.schedule_composer()
         for widget in self.thumbs.winfo_children():
             widget.destroy()
-        pictures = [] if self.recall else [f for f in self.files if isinstance(f, images.Picture)]
         if not pictures:
             self.thumbs.pack_forget()
             return
+        size = (72,44) if compact else (112,64)
         def remove(item):
             if not (self.busy or self.reading):
                 self.files = [f for f in self.files if f is not item]
@@ -4540,35 +5122,29 @@ class Chat:
         for item in pictures:
             tile = tk.Frame(self.thumbs, bg=self.thumbs["bg"])
             tile.pack(side="left", padx=(0,10))
-            self.thumbnail(tile, item, 112, 64, lambda i=item: self.show_files(chosen=i)).pack(side="left")
+            self.thumbnail(tile, item, *size, lambda i=item: self.show_files(chosen=i)).pack(side="left")
             tool(tile, "×", lambda i=item: remove(i), fg=QUIET, padx=5, pady=1).pack(side="left", anchor="n")
         self.thumbs.pack(fill="x", padx=17, pady=(12,0), before=self.input)
 
     def show_profile(self):
-        win = self.dialog("Personality and custom instructions", 680)
-        self.label(win, "Personality")
-        choice = ttk.Combobox(win, state="readonly", values=list(PERSONAS),font=("Segoe UI",11))
-        choice.pack(fill="x", padx=18)
+        win = self.dialog("Personality and custom instructions", 680, 500, (545,411))
+        heading(win,"Personality",self.icons["style"])
+        choice = ttk.Combobox(win, state="readonly", values=list(PERSONAS),font=(UI,11))
+        choice.pack(fill="x",padx=20)
         choice.set(self.profile["name"])
         hint = tk.StringVar()
         def explain(event=None):
             hint.set(PERSONAS[choice.get()] or "Answer clearly and directly, adapting to the request.")
         explain()
         choice.bind("<<ComboboxSelected>>",explain)
-        tk.Label(win, textvariable=hint, anchor="w", justify="left", wraplength=480, bg="#2b2a2e",
-                 fg="#c2b8cb", font=("Segoe UI",10)).pack(fill="x",padx=18,pady=(8,0))
-        self.label(win, "Custom system instructions")
-        bar = tk.Frame(win,bg="#2b2a2e")
-        bar.pack(side="bottom",fill="x",padx=18,pady=14)
+        caption(win,var=hint,padx=20,pady=(7,14))
+        caption(win,"Custom system instructions",font=(BOLD,12),color=INK,padx=20)
+        bar = strip(win,side="bottom",pady=14)
         default = tk.BooleanVar(value=False)
-        tk.Checkbutton(bar, text="Use for new chats", variable=default, bg="#2b2a2e",fg="white",
-                       activebackground="#2b2a2e",activeforeground="white",selectcolor="#4a464e",
-                       font=("Segoe UI",10)).pack(side="left")
-        tk.Label(win,text="Applies to future replies in this chat. Saved locally. Up to 2,000 characters.",
-                 anchor="w",bg="#2b2a2e",fg="#b7b1bb",font=("Segoe UI",10)).pack(side="bottom",fill="x",padx=18)
-        editor = ScrolledText(win, wrap="word", undo=True, bg="#403d44", fg="#faf7f2",bd=0,insertbackground="white",
-                              font=("Segoe UI",11),padx=10,pady=8)
-        editor.pack(fill="both",expand=True,padx=18,pady=(2,8))
+        check_option(bar,"Use for new chats",default)
+        caption(win,"Saved on this PC for future replies in this chat. Up to 2,000 characters.",
+                side="bottom",padx=20)
+        editor = text_box(panel(win,pady=9,fill=RAIL),bg=RAIL,editable=True,spacing2=3)
         self.bind_clipboard(editor)
         editor.insert("1.0",self.profile["instructions"])
         def reset():
@@ -4589,8 +5165,8 @@ class Chat:
             self.profile = profile
             self.update_tools()
             win.destroy()
-        self.button(bar,"Apply",apply,True).pack(side="right")
-        self.button(bar,"Reset",reset).pack(side="right",padx=8)
+        action_button(bar,"Apply",apply,True,"right")
+        action_button(bar,"Reset",reset,side="right")
 
     def choose_files(self):
         if len(self.files) >= MAX_FILES:
@@ -4633,29 +5209,26 @@ class Chat:
 
     def show_files(self, turn=None, chosen=None):
         files = [*turn["details"].get("files",[]), *turn.get("pictures",())] if turn else self.files
-        win = self.dialog("Message attachments",790)
-        self.label(win,"Saved attachments" if turn else "Review attachments")
-        names = ttk.Combobox(win, state="readonly", values=[attachment_name(x) for x in files],font=("Segoe UI",11))
-        names.pack(fill="x",padx=18,pady=4)
-        bar = tk.Frame(win,bg="#2b2a2e")
-        bar.pack(side="bottom",fill="x",padx=18,pady=12)
+        if not files:
+            return
+        win = self.dialog("Message attachments",790,560,(570,400))
+        heading(win,"Saved attachments" if turn else "Review attachments",self.icons["clip"])
+        names = ttk.Combobox(win,state="readonly",values=[attachment_name(x) for x in files],font=(UI,11))
+        names.pack(fill="x",padx=20)
+        bar = strip(win,side="bottom",pady=14)
         desc = ("Relay saves extracted text and a resized copy of each image when you send. "
                 "Long documents use selected excerpts."
                 if not turn else "Use “Sent excerpts” to see the exact source text provided to the model."
                 if turn["details"].get("references") else "This is the copy Relay saved with your message.")
-        tk.Label(win,text=desc,fg="#b7b1bb",bg="#2b2a2e",font=("Segoe UI",10),anchor="w",wraplength=510,
-                 justify="left").pack(side="bottom",padx=18,fill="x")
-        body = ScrolledText(win, bg=self.log.cget("bg"), fg=self.log.cget("fg"), bd=0, wrap="word",
-                            font=self.reply.body, padx=12, pady=8, spacing2=self.log.cget("spacing2"))
-        body.pack(fill="both",expand=True,padx=18,pady=8)
+        caption(win,desc,side="bottom",padx=20)
+        body = text_box(panel(win,pady=12),font=self.reply.body,spacing2=self.log.cget("spacing2"))
         self.bind_clipboard(body,transcript=True)
         def show(text):
-            body.configure(state="normal")
-            body.delete("1.0","end")
-            body.insert("1.0",text)
-            body.configure(state="disabled")
-            body.yview_moveto(0)
+            body.photo = None
+            replace_text(body,text)
         def select(event=None):
+            if not files or not win.winfo_exists():
+                return
             item = files[names.current()]
             if not isinstance(item, images.Picture):
                 show(item["text"])
@@ -4668,7 +5241,7 @@ class Chat:
             body.image_create("1.0",image=body.photo)
             body.configure(state="disabled")
         def resized(event):
-            if isinstance(files[names.current()], images.Picture) and (event.width,event.height) != body.room:
+            if getattr(body,"photo",None) and (event.width,event.height) != body.room:
                 body.room = event.width,event.height
                 win.after_idle(select)
         def remove():
@@ -4697,24 +5270,24 @@ class Chat:
         if chosen:
             names.current(next(i for i,x in enumerate(files) if x is chosen))
         select()
-        self.button(bar,"Done",win.destroy,True).pack(side="right")
+        action_button(bar,"Done",win.destroy,True,"right")
         if turn:
-            self.small_button(bar,"Attach again",reuse).pack(side="left")
+            action_button(bar,"Attach again",reuse)
             refs = turn["details"].get("references")
             if refs:
-                self.small_button(bar,"Sent excerpts",lambda:show(refs.strip())).pack(side="left",padx=8)
+                action_button(bar,"Sent excerpts",lambda:show(refs.strip()))
         else:
-            self.button(bar,"Remove selected",remove).pack(side="left")
-
+            action_button(bar,"Remove selected",remove,danger=True)
 
     def show_memory(self):
         _, memory = conversation(self.turns)
         win = self.dialog("Conversation summary")
-        self.label(win, f'Local summary of {memory["covered"]} earlier exchanges')
-        view = ScrolledText(win, wrap="word", bg=self.log.cget("bg"), fg=self.log.cget("fg"), bd=0,
-                            padx=18, pady=15, font=self.reply.body, spacing2=self.log.cget("spacing2"),
-                            spacing3=self.log.cget("spacing3"))
-        view.pack(fill="both", expand=True, padx=18, pady=(2, 16))
+        heading(win,"Conversation summary",self.icons["chat"])
+        caption(win,f'{memory["covered"]} earlier exchanges summarized locally',padx=20)
+        view = text_box(panel(win,pady=(12,20)),font=self.reply.body,spacing2=self.log.cget("spacing2"),
+                        spacing3=self.log.cget("spacing3"))
+        view.configure(state="normal")
+        self.bind_clipboard(view,transcript=True)
         if self.model is NO_MODEL and not memory["text"]:
             view.insert("end", "Choose a local model to set the conversation budget.")
             view.configure(state="disabled")
@@ -4745,19 +5318,19 @@ class Chat:
         self.schedule_preview()
         stats = totals(self.turns)
         if not self.turns:
-            self.summary.set("Saved on this PC")
+            self.summary.set("Chats stay on this PC")
         else:
             tail=duration(stats["compute_ms"])+" local compute"
-            self.summary.set(f'Chat   {stats["total_tokens"]:,} tokens   ·   {tail}')
+            self.summary.set(f'{stats["total_tokens"]:,} tokens   ·   {tail}')
         self.audit.configure(state="disabled" if self.busy else "normal")
 
     def show_question(self, text, turn):
         if self.log.compare("end-1c", ">", "1.0"):
-            self.append("\n\n")
+            self.append("\n")
         self.log.mark_set(f'journal_{turn["id"]}',"end-1c")
         self.log.mark_gravity(f'journal_{turn["id"]}',"left")
-        self.append("You\n","you")
-        self.append(text)
+        self.role("You", "you", self.icons["chat"])
+        self.append(text, "question")
         if turn["details"].get("journal"):
             scope=turn["details"]["journal"]
             self.append(f'\nJournal · {scope["label"]} · {len(scope["ids"])} in scope · New chat exits recall',"stats")
@@ -4783,8 +5356,18 @@ class Chat:
         original = self.current["model"] if self.current else self.choices.get()
         self.append("\n")
         model_name=turn["details"].get("run",{}).get("model",original)
-        self.append(model_name+"\n","bot")
+        self.role(model_name, "bot", self.icons["assistant"])
         self.reply.reset()
+
+    def role(self, name, tag, icon):
+        self.log.configure(state="normal")
+        start = self.log.index("end-1c")
+        self.log.image_create(start,image=icon,padx=(28-icon.width())//2,align="center")
+        self.log.insert("end", "  "+name+"\n", tag)
+        self.log.tag_add(tag,start,"end-1c")
+        self.log.configure(state="disabled")
+        if not self.rendering_history:
+            self.log.see("end")
 
     def copy_text(self, text, label):
         try:
@@ -4875,6 +5458,7 @@ class Chat:
                     log.insert(at, "\n", ())
                     button = self.small_button(log, "Copy code", lambda c=code: self.copy_text(c, "Code"))
                     log.window_create(at + " +1c", window=button, pady=3)
+                    log.tag_add("actions", at + " +1c")
             bar = tk.Frame(log, bg=log.cget("bg"))
             if turn["answer"]:
                 self.small_button(bar, "Copy reply", lambda: self.copy_text(turn["answer"], "Reply")).pack(side="left")
@@ -4885,7 +5469,8 @@ class Chat:
                 self.small_button(bar,f"Sources ({len(sources)})",lambda:self.show_journal(turn)).pack(side="left",padx=6)
             if turn["answer"]:
                 log.insert("end", "\n", ())
-            log.window_create("end-1c", window=bar, pady=4)
+            log.window_create("end-1c", window=bar, pady=3)
+            log.tag_add("actions","end-2c")
         finally:
             log.configure(state="disabled")
 
@@ -4900,15 +5485,13 @@ class Chat:
         if self.busy or self.unsaved or self.reading:
             return
         win = self.dialog("Edit message", 700)
-        self.label(win, "Send as a new chat and keep the original in History.")
-        field = ScrolledText(win, wrap="word", bg=self.input.cget("bg"), fg=self.input.cget("fg"),
-                             bd=0, insertbackground="white", undo=True, padx=14, pady=12, font=self.reply.body)
+        heading(win,"Edit message",self.icons["chat"])
+        caption(win,"Send as a new chat and keep the original in History.",padx=20)
+        bar = strip(win,side="bottom",pady=(0,16))
+        field = text_box(panel(win,pady=14,fill=RAIL),font=self.reply.body,bg=RAIL,editable=True)
         field.insert("end", turn["question"])
         self.bind_clipboard(field)
         field.edit_reset()
-        bar = tk.Frame(win, bg="#2b2a2e")
-        bar.pack(side="bottom", fill="x", padx=18, pady=14)
-        field.pack(fill="both", expand=True, padx=18, pady=6)
 
         def submit(event=None):
             text = field.get("1.0", "end").strip()
@@ -4919,8 +5502,8 @@ class Chat:
             self.branch(turn, text)
             return "break"
 
-        self.button(bar, "Send edit", submit, True).pack(side="right")
-        self.button(bar, "Cancel", win.destroy).pack(side="right", padx=10)
+        action_button(bar,"Send edit",submit,True,"right")
+        action_button(bar,"Cancel",win.destroy,side="right")
         field.bind("<Control-Return>", submit)
         field.focus_set()
 
@@ -4928,12 +5511,12 @@ class Chat:
         u, state = turn["usage"], turn["state"]
         self.message_actions(turn)
         if state == "inherited":
-            self.append("\nFrom original conversation", "stats")
+            self.append("     ·     From original conversation", "stats")
             return
         if turn["error"]:
-            self.append(("\n" if turn["answer"] else "") + turn["error"], "error")
+            self.append("\n" + turn["error"], "error")
         parts = [] if state == "complete" else [STATES[state]]
-        if u.get("prompt_tokens") is not None:
+        if u.get("prompt_tokens") is not None and u.get("output_tokens") is not None:
             seen = f' ({u["image_tokens"]:,} from images)' if u.get("image_tokens") else ""
             parts.extend([f'{u["prompt_tokens"]:,} in{seen}', f'{u["output_tokens"]:,} out'])
             if u.get("image_ms") and u.get("image_device") == "CPU":
@@ -4964,7 +5547,11 @@ class Chat:
             parts.append(info)
         if turn["details"].get("excerpted"):
             parts.append("Document excerpts used")
-        self.append("\n" + "   ·   ".join(parts), "stats")
+        if turn["error"]:
+            self.append("\n")
+        else:
+            self.append(self.stat_separator, "stat_separator")
+        self.append("   ·   ".join(parts), "stats")
 
     def has_drafts(self):
         active = self.current and self.current["id"]
@@ -5016,6 +5603,7 @@ class Chat:
             finally:
                 self.rendering_history=False
             self.to_bottom()
+            self.follow_after_layout()
         self.recent_private = self.hide_titles or not bool(chat)
         self.refresh_sidebar()
 
@@ -5027,6 +5615,17 @@ class Chat:
         self.status.set("Using local default" if chat and chat["model"] != self.choices.get() else "Ready")
         self.update_summary()
         self.input.focus_set()
+
+    def new_chat(self):
+        # A saved conversation keeps its draft when we navigate away. An
+        # unsent first message has no conversation to return to.
+        if not self.current and (self.files or self.input.get("1.0","end-1c").strip()):
+            if not messagebox.askyesno("Discard this draft?",
+                    "Starting a new chat will discard this draft and its attachments. Continue?",
+                    parent=self.root, default="no"):
+                return
+        self.hide_overlay()
+        self.clear()
 
     def clear(self):
         if not self.busy and not self.unsaved and self.choices.get() != self.library.default:
@@ -5061,8 +5660,7 @@ class Chat:
         else:
             self.update_selection()
         for row in self.recent_list.winfo_children():
-            for button in row.winfo_children():
-                button.configure(state="disabled" if busy else "normal")
+            row.button.configure(state="disabled" if busy else "normal")
 
     def send(self, branch=None, index=None, replacement=None):
         if self.reading:
@@ -5221,6 +5819,15 @@ class Chat:
                     self.status.set("Saving failed. Will retry.")
         self.poll_id = self.root.after(32 if self.busy else 75, self.poll)
 
+    def request_close(self):
+        # Only the window close command needs this prompt. Setup already
+        # confirms draft loss before it starts, and test windows use close().
+        if self.has_drafts() and not messagebox.askyesno("Discard unsent drafts?",
+                "Closing Relay will discard unsent messages and attachments in all chats. Close Relay?",
+                parent=self.root, default="no"):
+            return
+        self.close()
+
     def close(self):
         if self.manager:
             self.manager.close(exit_app=True)
@@ -5241,65 +5848,119 @@ class Chat:
         self.engine.latest_preview = None
         self.engine.jobs.put(None)
         self.log.stop_motion()
-        for task in (self.resize_id,self.composer_id):
+        for task in (self.resize_id,self.composer_id,self.bottom_id):
             if task:
                 self.root.after_cancel(task)
         self.dashboard.stop.set()
         self.history.db.close()
         self.root.destroy()
 
-    def dialog(self, title, width=790):
-        win = tk.Toplevel(self.root, bg="#2b2a2e")
+    def dialog(self, title, width=790, height=510, minimum=(550,350), parent=None):
+        owner = parent or self.root
+        win = tk.Toplevel(owner, bg=SHELL)
         set_window_icon(win)
         win.title(title)
-        win.geometry(f"{min(width, win.winfo_screenwidth() - 50)}x{min(490, win.winfo_screenheight() - 100)}")
-        win.minsize(550, 330)
-        win.transient(self.root)
+        window_size(win, width, height, minimum)
+        win.transient(owner)
         win.grab_set()
+        if parent:
+            win.bind("<Destroy>", lambda e:parent.grab_set() if e.widget is win and parent.winfo_exists() else None)
         win.bind("<Escape>", lambda e: win.destroy())
         return win
 
-    def label(self, win, text):
-        tk.Label(win, text=text, bg="#2b2a2e", fg="#f0ede9", font=("Segoe UI Semibold", 12),
-                 anchor="w").pack(fill="x", padx=18, pady=(14, 8))
-
-    def table(self, win, columns):
-        frame = tk.Frame(win, bg="#363539")
-        frame.pack(fill="both", expand=True, padx=18, pady=8)
-        style = ttk.Style()
-        style.configure("Chat.Treeview", background="#363539", fieldbackground="#363539",
-                        foreground="#faf7f2", rowheight=32, font=("Segoe UI", 10), borderwidth=0)
-        style.map("Chat.Treeview", background=[("selected", "#665579")], foreground=[("selected", "white")])
-        style.configure("Chat.Treeview.Heading", background="#4a464e", foreground="white",
-                        font=("Segoe UI Semibold", 10), padding=5)
-        style.map("Chat.Treeview.Heading", background=[("active", "#59545e")])
+    def table(self, win, columns, *, padx=0, pady=0):
+        frame = tk.Frame(win, bg=PANEL)
+        frame.pack(fill="both", expand=True, padx=padx, pady=pady)
         tree = ttk.Treeview(frame, columns=[c[0] for c in columns], show="headings",
-                            selectmode="browse", style="Chat.Treeview")
+                            selectmode="browse", style="Chat.Treeview", height=1)
         for name, width in columns:
             tree.heading(name, text=name, anchor="w")
             tree.column(name, width=width, minwidth=width, stretch=True)
         yscroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
         xscroll = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
-        tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
-        yscroll.pack(side="right", fill="y")
-        xscroll.pack(side="bottom", fill="x")
-        tree.pack(fill="both", expand=True)
+        def scroll(bar, first, last):
+            bar.set(first,last)
+            if float(first)<=0 and float(last)>=1:
+                bar.grid_remove()
+            else:
+                bar.grid()
+        tree.configure(yscrollcommand=lambda a,b:scroll(yscroll,a,b), xscrollcommand=lambda a,b:scroll(xscroll,a,b))
+        frame.columnconfigure(0,weight=1)
+        frame.rowconfigure(0,weight=1)
+        tree.grid(row=0,column=0,sticky="nsew")
+        yscroll.grid(row=0,column=1,sticky="ns")
+        xscroll.grid(row=1,column=0,sticky="ew")
         return tree
 
     def show_history(self):
-        win = self.dialog("Chat history", 900)
-        win.bind("<Destroy>",lambda e:self.refresh_sidebar() if e.widget is win else None)
-        self.label(win, "Search saved chats")
+        win = self.dialog("Chat history", 1020, 650, (745,475))
+        top = heading(win, "History", self.icons["history"])
+        count = tk.StringVar()
+        tk.Label(top,textvariable=count,bg=SHELL,fg=QUIET,font=(UI,10)).pack(side="left",padx=12)
+        tool(top,"Journal",lambda:(win.destroy(), self.show_journal()),self.icons["book"],
+             fg=ACCENT,bold=True).pack(side="right")
+        filters = strip(win,pady=(0,14))
         query = tk.StringVar()
-        filters = tk.Frame(win, bg="#2b2a2e")
-        filters.pack(fill="x", padx=18)
-        folder_filter = ttk.Combobox(filters, state="readonly", width=22)
+        folder_filter = ttk.Combobox(filters, state="readonly", width=19, font=(UI,11))
         folder_filter.pack(side="right", padx=(10,0))
-        search = tk.Entry(filters, textvariable=query, bg="#403d44", fg="white", insertbackground="white",
-                          relief="flat", font=("Segoe UI", 12))
-        search.pack(fill="x", expand=True, ipady=6)
-        tree = self.table(win, [("Conversation", 260), ("Folder", 120), ("Model", 130), ("Last message", 160)])
+        search = field_entry(filters, query, "Search titles and messages")
+        bar = strip(win,side="bottom",pady=(12,16))
+        panes = tk.Frame(win,bg=SHELL)
+        panes.pack(fill="both",expand=True,padx=20)
+        panes.columnconfigure(0,weight=6,uniform="history")
+        panes.columnconfigure(1,weight=5,uniform="history")
+        panes.rowconfigure(0,weight=1)
+        left = Surface(panes,PANEL,RULE,13)
+        left.grid(row=0,column=0,sticky="nsew",padx=(0,7))
+        left.pack_propagate(False)
+        tree = self.table(left,[("Conversation",140),("Last message",145)],padx=10,pady=12)
+        tree.column("Last message", stretch=False, width=max(145,tkfont.Font(font=(UI,11)).measure("2026-12-30  23:50")+18))
+        tree.column("Conversation", minwidth=90)
+        empty = tk.Label(tree,bg=PANEL,fg=QUIET,font=(UI,11))
+        right = Surface(panes,PANEL,RULE,13)
+        right.grid(row=0,column=1,sticky="nsew",padx=(7,0))
+        right.pack_propagate(False)
+        caption(right,"Conversation preview",font=(BOLD,11),color=ACCENT,padx=16,pady=(14,6))
+        preview = text_box(right,padx=16,pady=8,spacing2=3)
+        preview.frame.pack_configure(pady=(0,14),padx=(0,8))
+        self.bind_clipboard(preview,transcript=True)
+        preview.tag_configure("title",foreground=INK,font=(BOLD,14),spacing3=6)
+        preview.tag_configure("info",foreground=QUIET,font=(UI,10),spacing3=5)
+        preview.tag_configure("you",foreground=ACCENT,font=(BOLD,11),spacing1=12,spacing3=4)
+        preview.tag_configure("reply",foreground=MINT,font=(BOLD,11),spacing1=12,spacing3=4)
         chats = {}
+
+        def display(event=None):
+            chat = selected()
+            for control in actions:
+                control.configure(state="normal" if chat else "disabled")
+            pin.configure(text="Unpin" if chat and chat["pinned"] else "Pin")
+            preview.configure(state="normal")
+            preview.delete("1.0","end")
+            if chat:
+                empty.place_forget()
+                preview.insert("end",chat["title"]+"\n","title")
+                preview.insert("end",(chat["folder"] or "Unfiled")+"   ·   "+chat["model"]+"\n","info")
+                # Read just one matching exchange, without loading attachments or the full chat.
+                term = query.get().strip()
+                row = self.history.db.execute("""SELECT question,answer,sent FROM turns
+                    WHERE chat_id=? AND (instr(lower(question),lower(?)) OR instr(lower(answer),lower(?)))
+                    ORDER BY id DESC LIMIT 1""",(chat["id"],term,term)).fetchone() if term else None
+                if row is None:
+                    row = self.history.db.execute("""SELECT question,answer,sent FROM turns
+                        WHERE chat_id=? ORDER BY id DESC LIMIT 1""",(chat["id"],)).fetchone()
+                if row:
+                    preview.insert("end",local_time(row["sent"])+"\n","info")
+                    preview.insert("end","You\n","you")
+                    preview.insert("end",row["question"]+"\n")
+                    preview.insert("end",APP_NAME+"\n","reply")
+                    preview.insert("end",row["answer"] or "No reply recorded.")
+            else:
+                empty.configure(text="No matching chats" if query.get() or folder_filter.current() else "No saved chats yet")
+                empty.place(relx=.5,rely=.45,anchor="center")
+                preview.insert("end","Select a chat to read its latest matching exchange here.","info")
+            preview.configure(state="disabled")
+            preview.yview_moveto(0)
 
         def refresh(*args):
             previous = tree.selection()
@@ -5320,12 +5981,13 @@ class Chat:
                 iid = str(c["id"])
                 chats[iid] = c
                 title = ("★  " if c["pinned"] else "") + c["title"]
-                tree.insert("", "end", iid=iid, values=(title, c["folder"] or "—", c["model"],local_time(c["updated"])))
+                tree.insert("", "end", iid=iid, values=(title, local_time(c["updated"])))
             if chats:
                 cid = previous[0] if previous else str(self.current["id"]) if self.current else ""
                 tree.selection_set(cid if cid in chats else next(iter(chats)))
                 tree.see(tree.selection()[0])
             count.set(f"{len(chats)} saved")
+            display()
 
         def selected():
             return chats[tree.selection()[0]] if tree.selection() else None
@@ -5336,58 +5998,60 @@ class Chat:
                 self.history.organize(c["id"], **changes)
                 if self.current and self.current["id"] == c["id"]:
                     self.current.update(changes)
+                self.refresh_sidebar()
                 refresh()
 
         def toggle_pin():
             if selected():
                 organize(pinned=int(not selected()["pinned"]))
 
-        def move():
+        def change_name(folder=False):
             c = selected()
             if not c:
                 return
-            page = tk.Toplevel(win, bg="#2b2a2e")
-            set_window_icon(page)
-            page.title("Move conversation")
-            page.transient(win)
-            self.label(page, "Choose a folder or type a new name")
-            folders = sorted({x["folder"] for x in self.history.recent() if x["folder"]},key=str.casefold)
-            entry = ttk.Combobox(page, values=folders, width=36)
-            entry.pack(padx=18,pady=6,fill="x")
-            entry.set(c["folder"])
+            title = "Move conversation" if folder else "Rename chat"
+            page = self.dialog(title,480,210,(400,192),parent=win)
+            page.resizable(True,False)
+            heading(page,title,self.icons["history"])
+            field = strip(page)
+            value = tk.StringVar(value=c["folder"] if folder else c["title"])
+            if folder:
+                folders = sorted({x["folder"] for x in self.history.recent() if x["folder"]},key=str.casefold)
+                entry = ttk.Combobox(field,values=folders,textvariable=value,font=(UI,11))
+                entry.pack(fill="x")
+            else:
+                entry = field_entry(field,value,"Conversation name")
+            caption(page,"Choose a folder or type a new name." if folder else "Use up to 120 characters.",padx=20,pady=6)
             def apply(name):
-                name = " ".join(name.split())[:60]
-                name = next((f for f in folders if f.casefold()==name.casefold()),name)
-                organize(folder=name)
+                if folder:
+                    name = " ".join(name.split())[:60]
+                    organize(folder=next((f for f in folders if f.casefold()==name.casefold()),name))
+                else:
+                    name = name.strip()[:120]
+                    if not name:
+                        return
+                    self.history.rename(c["id"],name)
+                    if self.current and self.current["id"]==c["id"]:
+                        self.current["title"] = name
+                        self.title()
+                    self.refresh_sidebar()
+                    refresh()
                 page.destroy()
-            self.button(page,"Move here",lambda:apply(entry.get()),True).pack(side="right",padx=18,pady=14)
-            self.small_button(page,"Remove from folder",lambda:apply("")).pack(side="left",padx=18)
-            page.bind("<Return>", lambda e: apply(entry.get()))
-            page.bind("<Escape>", lambda e: page.destroy())
-            page.grab_set()
+            buttons = strip(page,side="bottom",pady=(6,16))
+            action_button(buttons,"Move here" if folder else "Save",lambda:apply(value.get()),True,"right")
+            if folder:
+                tool(buttons,"Remove from folder",lambda:apply(""),fg=ACCENT).pack(side="left")
+            else:
+                action_button(buttons,"Cancel",page.destroy,side="right")
+            entry.bind("<Return>",lambda e:apply(value.get()))
             entry.focus_set()
-            win.wait_window(page)
-            if win.winfo_exists():
-                win.grab_set()
+            entry.selection_range(0,"end")
 
         def choose(event=None):
             c = selected()
             if c:
                 self.open_chat(c)
                 win.destroy()
-
-        def rename():
-            c = selected()
-            if not c:
-                return
-            title = simpledialog.askstring("Rename chat", "Conversation name", initialvalue=c["title"], parent=win)
-            if title and title.strip():
-                title = title.strip()[:120]
-                self.history.rename(c["id"], title)
-                if self.current and self.current["id"] == c["id"]:
-                    self.current["title"] = title
-                    self.title()
-                refresh()
 
         def remove():
             c = selected()
@@ -5398,36 +6062,35 @@ class Chat:
                     self.clear()
                 self.drafts.pop(c["id"], None)
                 self.file_drafts.pop(c["id"], None)
+                self.refresh_sidebar()
                 refresh()
 
-        bar = tk.Frame(win, bg="#2b2a2e")
-        bar.pack(fill="x", padx=18, pady=(4, 16))
-        count = tk.StringVar()
-        tk.Label(bar, textvariable=count, bg="#2b2a2e", fg="#b7b1bb", font=("Segoe UI", 10)).pack(side="left")
-        for name, fn in (("Open", choose), ("Move", move), ("Rename", rename), ("Delete", remove)):
-            self.button(bar, name, fn, name == "Open").pack(side="right", padx=(5, 0))
-        self.small_button(bar,"Journal",lambda:(win.destroy(),self.show_journal())).pack(side="left",padx=6)
-        pin = self.button(bar, "Pin", toggle_pin)
-        pin.pack(side="right", padx=(5,0))
-        tree.bind("<<TreeviewSelect>>",lambda e: pin.configure(text="Unpin" if selected() and selected()["pinned"] else "Pin"))
+        pin = action_button(bar,"Pin",toggle_pin)
+        actions = [pin, action_button(bar,"Move",lambda:change_name(True)),
+                   action_button(bar,"Rename",change_name), action_button(bar,"Delete",remove,danger=True),
+                   action_button(bar,"Open chat",choose,True,"right")]
+        tree.bind("<<TreeviewSelect>>",display)
         folder_filter.bind("<<ComboboxSelected>>",refresh)
-        query.trace_add("write", refresh)
-        tree.bind("<Double-1>", choose)
-        win.bind("<Return>", choose)
+        watch_field(search,query,refresh)
+        tree.bind("<Double-1>",lambda e:choose() if tree.identify_row(e.y) else None)
+        tree.bind("<Return>",choose)
+        search.bind("<Return>",choose)
+        win.bind("<Control-f>",lambda e:search.focus_set())
         refresh()
         search.focus_set()
 
     def show_usage(self):
         win,calls,rows=usage_window(self)
         sums = totals(self.turns)
-        self.label(calls, f'{sums["total_tokens"]:,} tokens    ·    {sums["prompt_tokens"]:,} input    ·    '
-                        f'{sums["output_tokens"]:,} output    ·    {duration(sums["compute_ms"])} local compute')
+        caption(calls,f'{sums["total_tokens"]:,} tokens    ·    {sums["prompt_tokens"]:,} input    ·    '
+                      f'{sums["output_tokens"]:,} output    ·    {duration(sums["compute_ms"])} local compute',
+                color=INK,font=(BOLD,12),pady=(14,12))
         detail = tk.StringVar()
-        tk.Label(calls, textvariable=detail, bg="#2b2a2e", fg="#b7b1bb", anchor="w",
-                 font=("Segoe UI", 10)).pack(fill="x", padx=18)
-        tree = self.table(calls, [("Turn ID", 66), ("Call", 96), ("Model", 220),("Status", 92), ("Input", 65), ("Reused", 72),
-                                ("Output", 65), ("Tok/s", 72), ("Compute", 88), ("First text", 90),
-                                ("Elapsed", 85), ("Check", 100)])
+        caption(calls,var=detail,side="bottom",pady=(10,6))
+        body = panel(calls,padx=0,inset=10)
+        tree = self.table(body, [("Turn ID",72), ("Call",98), ("Model",202),("Status",92), ("Input",76),
+                                 ("Reused",74), ("Output",76), ("Tok/s",72), ("Compute",88), ("First text",90),
+                                 ("Elapsed",85), ("Check",100)])
         for i, t in enumerate(rows):
             u = t["usage"]
             tree.insert("", "end", iid=str(i), values=(t["id"], t["kind"], t["run"].get("model",self.current["model"]),
@@ -5460,25 +6123,22 @@ class Chat:
                     messagebox.showerror("Export failed", str(exc), parent=win)
 
         def guide():
-            page = self.dialog("How to audit token usage", 820)
-            page.transient(win)
-            view = ScrolledText(page, wrap="word", bg="#363539", fg="#faf7f2", bd=0, highlightthickness=0,
-                                padx=20, pady=15, font=("Segoe UI", 12), spacing3=5, state="disabled")
-            view.pack(fill="both", expand=True)
-            ReplyView(view).render((APP_DIR / "docs" / "token-audit.md").read_text(encoding="utf-8"))
+            page = self.dialog("How to audit token usage", 820, 610, parent=win)
+            heading(page,"Token audit guide",self.icons["book"])
+            view = text_box(panel(page,pady=(0,18),inset=10),font=self.reply.body,padx=10,pady=6,spacing3=5)
+            self.bind_clipboard(view,transcript=True)
+            guide_view = ReplyView(view)
+            guide_view.render((APP_DIR / "docs" / "token-audit.md").read_text(encoding="utf-8"))
             view.yview_moveto(0)
-            page.bind("<Destroy>", lambda e: win.grab_set() if e.widget == page and win.winfo_exists() else None)
 
-        bar = tk.Frame(win, bg="#2b2a2e")
-        bar.pack(side="bottom",before=calls.master,fill="x", padx=18, pady=(4, 16))
-        self.button(bar, "Audit guide", guide).pack(side="left")
-        tk.Label(bar,text="Current chat exports",bg="#2b2a2e",fg="#b7b1bb",
-                 font=("Segoe UI",10)).pack(side="left",padx=14)
-        for name, detailed in (("Export CSV", False), ("Token IDs", True)):
-            button = self.button(bar, name, lambda d=detailed: export(d), not detailed)
-            button.pack(side="right", padx=(8, 0))
+        bar = tk.Frame(win,bg=SHELL)
+        bar.pack(side="bottom",before=calls.master,fill="x",padx=20,pady=(5,15))
+        action_button(bar, "Audit guide", guide)
+        for name, detailed in (("Export CSV",False),("Token IDs",True)):
+            button = action_button(bar, name, lambda d=detailed:export(d), not detailed, "right")
             if not self.turns:
                 button.configure(state="disabled")
+        tk.Label(bar,text="Current chat exports",bg=SHELL,fg=QUIET,font=(UI,10)).pack(side="right",padx=10)
         tree.bind("<<TreeviewSelect>>", select)
         if rows:
             last = str(len(rows) - 1)
