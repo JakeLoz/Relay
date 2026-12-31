@@ -881,10 +881,12 @@ class Tested(NamedTuple):
 TESTED = (
     Tested("Qwen3.5 4B", "unsloth/Qwen3.5-4B-GGUF",
            "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4", 3413361504),
-    Tested("Qwen3.5 9B", "unsloth/Qwen3.5-9B-GGUF",
-           "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8", 6598688544),
     Tested("Qwen3-VL 8B", "Qwen/Qwen3-VL-8B-Instruct-GGUF",
            "67d1659bfe71b89d50b45a4ad1a9e5b997e5bb16ce5da66a6a6167abd569e9e2", 5780074528),
+    Tested("Gemma 4 E4B", "unsloth/gemma-4-E4B-it-GGUF",
+           "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87", 5967544256),
+    Tested("Qwen3.5 9B", "unsloth/Qwen3.5-9B-GGUF",
+           "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8", 6598688544),
 )
 # Words publishers use for models whose refusals were removed. An unlabelled model is not caught.
 ALTERED = re.compile("uncensor|decensor|abliter|obliterat|heretic|derestrict", re.I)
@@ -2542,7 +2544,7 @@ class ModelManager:
         cards = tk.Frame(box,bg=self.BG)
         cards.pack(fill="x")
         for i,model in enumerate(TESTED):
-            card = self.app.button(cards,f"{model.label}\nText and images   ·   {model.size/2**30:.1f} GiB",
+            card = self.app.button(cards,f"{model.label}\n{model.size/2**30:.1f} GiB with images",
                                    lambda m=model:self.choose(m.repo))
             card.configure(justify="left",anchor="w",padx=12,pady=6,font=("Segoe UI",10))
             cards.columnconfigure(i,weight=1,uniform="card")

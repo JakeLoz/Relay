@@ -215,6 +215,8 @@ class HubTests(unittest.TestCase):
             self.assertRegex(model.sha256, "^[0-9a-f]{64}$")
             self.assertEqual(relay.model_link(model.repo), (model.repo, ""))
             self.assertFalse(relay.ALTERED.search(model.repo))
+        self.assertEqual(sorted(relay.TESTED, key=lambda model: model.size), list(relay.TESTED))
+        self.assertEqual(len({model.repo for model in relay.TESTED}), len(relay.TESTED))
 
     def test_graphics_card_estimate(self):
         self.assertEqual([relay.gpu_fit(gib, 8.0) for gib in (4.4, 6.6, 7.4, 8.1)], ["Fits", "Fits", "Tight fit", "Too big"])
