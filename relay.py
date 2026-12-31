@@ -25,7 +25,7 @@ from markdown_it import MarkdownIt
 from markdown_it.tree import SyntaxTreeNode
 
 APP_NAME = "Relay"
-APP_VERSION = "0.1.1"
+APP_VERSION = "0.2.0"
 # Source launches use python -I. Keep the system import path isolated and add
 # only Relay's own directory for the bundled updater module.
 if not getattr(sys, "frozen", False) and str(Path(__file__).resolve().parent) not in sys.path:
