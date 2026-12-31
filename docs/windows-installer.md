@@ -51,7 +51,7 @@ python -m venv .venv
 
 Every package is locked by version and SHA-256 hash, including indirect ones, so pip stops if a download differs. To update one, change its version and hashes together. The hashes are listed with each file on PyPI. numpy has separate lines for Python 3.11 and 3.13 because its current releases need Python 3.12 or later.
 
-Omit `--test-model` to run without weights. The build runs unit tests, bundles Relay with PyInstaller, checks binary origins, runs the frozen executable against temporary test data, then compiles [Relay.iss](../installer/Relay.iss). The model test exercises the packaged GGUF reader, inference and token accounting. The GGUF stays outside the build. License notices are collected from the build environment and the [llama.cpp revision used by the pinned wheel](https://github.com/ggml-org/llama.cpp/blob/a956a852c9c8bc1fb07206364838ddef299178c0/LICENSE).
+Omit `--test-model` to run without weights. Add `--test-vision` with the model's vision file to check image replies too. The build runs unit tests, bundles Relay with PyInstaller, checks binary origins, runs the frozen executable against temporary test data, then compiles [Relay.iss](../installer/Relay.iss). The model test exercises the packaged GGUF reader, inference and token accounting. The GGUF stays outside the build. License notices are collected from the build environment and the [llama.cpp revision used by the pinned wheel](https://github.com/ggml-org/llama.cpp/blob/a956a852c9c8bc1fb07206364838ddef299178c0/LICENSE).
 
 ## Release checklist
 

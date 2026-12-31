@@ -5742,7 +5742,7 @@ if __name__ == "__main__":
             if errors:
                 raise errors[0]
             print("PASS opt-in update manager", flush=True)
-            if len(sys.argv) == 3 and sys.argv[1] == "--test":
+            if len(sys.argv) in (3, 5) and sys.argv[1] == "--test":
                 # Optional end-to-end release check, with the provided local weights.
                 spec = inspect_local(sys.argv[2], lambda _msg: None, threading.Event())
                 llm = load_model(spec)
@@ -5755,6 +5755,29 @@ if __name__ == "__main__":
                 finally:
                     llm.close()
                 print("PASS packaged local generation", flush=True)
+            if len(sys.argv) == 5:
+                # The same route as a sent message, with a vision file and a picture that is red on the left, blue on the right.
+                spec = inspect_vision(sys.argv[3], spec, lambda _msg: None, threading.Event())
+                read = queue.Queue()
+                extract_in_worker([sys.argv[4]], read)
+                pictures, problems = read.get()
+                assert not problems, problems
+                prior, memory = conversation([])
+                memory = dict(memory, profile=DEFAULT_PROFILE, files=[], pictures=tuple(pictures), has_pictures=False)
+                app.engine.stop.clear()
+                app.engine.jobs.put((spec._replace(reply=64), "test", prior, "Name the two colors in this image, left to right.",
+                                     time.perf_counter(), memory))
+                answer = ""
+                while True:
+                    kind, data = app.engine.output.get(timeout=180)
+                    if kind == "text":
+                        answer += data
+                    if kind == "finish":
+                        break
+                assert data[0] == "complete" and not data[1], data[:2]
+                assert re.search("red.*blue", answer, re.I | re.S), answer
+                assert data[2]["image_tokens"] > 0
+                print("PASS packaged image reply", flush=True)
         except Exception:
             # A failing automated check must not wait for a windowed error dialog.
             import traceback

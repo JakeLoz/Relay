@@ -104,7 +104,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iscc", type=Path, help="Inno Setup 7 ISCC.exe")
     parser.add_argument("--test-model", type=Path, help="Optional local GGUF to test. Never included in setup.")
+    parser.add_argument("--test-vision", type=Path, help="Optional vision file for the test model. Never included in setup.")
     args = parser.parse_args()
+    if args.test_vision and not args.test_model:
+        parser.error("--test-vision needs --test-model.")
     if sys.platform != "win32" or sys.maxsize <= 2**32 or sys.prefix == sys.base_prefix:
         parser.error("Use a clean Windows x64 Python virtual environment.")
     compiler = args.iscc or shutil.which("ISCC.exe")
@@ -116,7 +119,7 @@ def main():
     subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"], cwd=ROOT, check=True)
     freeze(version)
     from smoke import check_bundle
-    check_bundle(EXE, args.test_model)
+    check_bundle(EXE, args.test_model, args.test_vision)
     subprocess.run([compiler, f"/DRelayVersion={version}", f"/DSourceDir={BUNDLE}",
                     f"/O{OUTPUT}", HERE / "Relay.iss"], check=True)
     setup = OUTPUT / f"Relay-Setup-{version}-x64.exe"

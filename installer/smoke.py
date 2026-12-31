@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 
-def check_bundle(exe, model=None):
+def check_bundle(exe, model=None, vision=None):
     exe = Path(exe).resolve(strict=True)
     base = exe.parent / "_internal"
     for name in ("assets/Relay.ico", "docs/token-audit.md", "docs/journal.md", "ThirdPartyNotices.txt",
@@ -51,20 +51,33 @@ def check_bundle(exe, model=None):
         assert (image["name"], image["width"], image["height"]) == (bitmap.name, 2, 2)
         print("PASS packaged text, PDF and image workers", flush=True)
         args = [model.resolve(strict=True)] if model else []
+        if vision:
+            # Left half red, right half blue.
+            picture = work / "colors.bmp"
+            row = bytes([0, 0, 255]) * 160 + bytes([255, 0, 0]) * 160
+            picture.write_bytes(b"BM" + struct.pack("<IHHIIiiHHIIiiII", 54 + len(row) * 240, 0, 0, 54, 40, 320, 240, 1, 24,
+                                                    0, len(row) * 240, 0, 0, 0, 0) + row * 240)
+            args += [vision.resolve(strict=True), picture]
         output = run("--test", *args, timeout=240 if args else 90)
         checks = [b"PASS resume", b"PASS opt-in update manager"]
         if model:
             checks.append(b"PASS packaged local generation")
+        if vision:
+            checks.append(b"PASS packaged image reply")
         if not all(marker in output for marker in checks):
             raise RuntimeError("The packaged Relay test did not finish")
         if (work / "Relay" / "history.sqlite3").exists():
             raise RuntimeError("UI test accessed a persistent chat database")
-        print("PASS packaged UI" + (" and real GGUF inspection and generation" if model else ""), flush=True)
+        print("PASS packaged UI" + (" and real GGUF inspection and generation" if model else "")
+              + (", with an image" if vision else ""), flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path)
     parser.add_argument("--test-model", type=Path)
+    parser.add_argument("--test-vision", type=Path, help="The model's vision file. Needs --test-model.")
     options = parser.parse_args()
-    check_bundle(options.exe, options.test_model)
+    if options.test_vision and not options.test_model:
+        parser.error("--test-vision needs --test-model.")
+    check_bundle(options.exe, options.test_model, options.test_vision)
